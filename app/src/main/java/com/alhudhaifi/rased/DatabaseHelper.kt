@@ -793,18 +793,23 @@ class DatabaseHelper private constructor(context: Context) :
 
     @Synchronized
     fun importBackupJson(json: String): Int {
-        val root = JSONObject(json)
-        val arr = root.getJSONArray("links")
+        val cleaned = json.trim().removePrefix("\uFEFF").trim()
+        val arr = if (cleaned.startsWith("[")) {
+            JSONArray(cleaned)
+        } else {
+            JSONObject(cleaned).getJSONArray("links")
+        }
         var count = 0
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val url = o.getString("url")
-            val code = o.optString("inviteCode", SmartEngine.extractInviteCode(url))
+            val url = o.optString("url", "").trim()
+            if (url.isEmpty()) continue
+            val code = o.optString("inviteCode", "").ifBlank { SmartEngine.extractInviteCode(url) }
             val inserted = insertLink(
                 GroupLink(
                     url = url,
-                    name = o.getString("name"),
-                    category = o.getString("category"),
+                    name = o.optString("name", "قروب واتساب"),
+                    category = o.optString("category", "أخرى"),
                     isCopied = o.optBoolean("isCopied", false),
                     isSaved = o.optBoolean("isSaved", false),
                     isProtected = o.optBoolean("isProtected", false),
