@@ -5,13 +5,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -19,13 +23,41 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import java.text.SimpleDateFormat
 import java.util.*
 
 class MainActivity : AppCompatActivity() {
 
+    private data class UiPalette(
+        val isDark: Boolean,
+        val bg: Int,
+        val cardBg: Int,
+        val cardStroke: Int,
+        val headerStart: Int,
+        val headerEnd: Int,
+        val primary: Int,
+        val primaryDark: Int,
+        val primarySoft: Int,
+        val accent: Int,
+        val textPrimary: Int,
+        val textSecondary: Int,
+        val textMuted: Int,
+        val inputBg: Int,
+        val inputStroke: Int,
+        val chipBg: Int,
+        val chipStroke: Int,
+        val danger: Int,
+        val dangerSoft: Int,
+        val gold: Int,
+        val goldSoft: Int,
+        val success: Int,
+        val successSoft: Int
+    )
+
+    private lateinit var ui: UiPalette
     private lateinit var db: DatabaseHelper
-    private lateinit var btnAuto: Button
+    private lateinit var btnAuto: TextView
     private lateinit var categorySpinner: Spinner
     private lateinit var dateSpinner: Spinner
     private lateinit var searchInput: EditText
@@ -33,7 +65,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var linkAdapter: LinkAdapter
     private lateinit var statsText: TextView
     private lateinit var batchBar: LinearLayout
-    private lateinit var alertBtn: Button
+    private lateinit var alertBtn: TextView
+    private lateinit var btnSavedChip: TextView
+    private lateinit var btnProtChip: TextView
+    private lateinit var btnSelectAllChip: TextView
+
+    private lateinit var statTotalVal: TextView
+    private lateinit var statTodayVal: TextView
+    private lateinit var statSavedVal: TextView
 
     private var selectedCategory = "الكل"
     private var selectedDateFilter = "الكل"
@@ -95,20 +134,255 @@ class MainActivity : AppCompatActivity() {
 
     private fun prefs() = getSharedPreferences("rased_prefs", Context.MODE_PRIVATE)
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildPalette(): UiPalette {
+        val nightFlags = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val isDark = nightFlags == Configuration.UI_MODE_NIGHT_YES
+        return if (isDark) {
+            UiPalette(
+                isDark = true,
+                bg = Color.parseColor("#0B1120"),
+                cardBg = Color.parseColor("#131C31"),
+                cardStroke = Color.parseColor("#1E2D4A"),
+                headerStart = Color.parseColor("#0F1D4A"),
+                headerEnd = Color.parseColor("#1D4ED8"),
+                primary = Color.parseColor("#3B82F6"),
+                primaryDark = Color.parseColor("#1D4ED8"),
+                primarySoft = Color.parseColor("#172554"),
+                accent = Color.parseColor("#60A5FA"),
+                textPrimary = Color.parseColor("#F8FAFC"),
+                textSecondary = Color.parseColor("#CBD5E1"),
+                textMuted = Color.parseColor("#94A3B8"),
+                inputBg = Color.parseColor("#131C31"),
+                inputStroke = Color.parseColor("#2A3B5C"),
+                chipBg = Color.parseColor("#131C31"),
+                chipStroke = Color.parseColor("#2A3B5C"),
+                danger = Color.parseColor("#EF4444"),
+                dangerSoft = Color.parseColor("#3B151A"),
+                gold = Color.parseColor("#F59E0B"),
+                goldSoft = Color.parseColor("#38280D"),
+                success = Color.parseColor("#10B981"),
+                successSoft = Color.parseColor("#0D3326")
+            )
+        } else {
+            UiPalette(
+                isDark = false,
+                bg = Color.parseColor("#F1F5F9"),
+                cardBg = Color.parseColor("#FFFFFF"),
+                cardStroke = Color.parseColor("#E2E8F0"),
+                headerStart = Color.parseColor("#1E3A8A"),
+                headerEnd = Color.parseColor("#2563EB"),
+                primary = Color.parseColor("#1D4ED8"),
+                primaryDark = Color.parseColor("#1E3A8A"),
+                primarySoft = Color.parseColor("#DBEAFE"),
+                accent = Color.parseColor("#2563EB"),
+                textPrimary = Color.parseColor("#0F172A"),
+                textSecondary = Color.parseColor("#334155"),
+                textMuted = Color.parseColor("#64748B"),
+                inputBg = Color.parseColor("#FFFFFF"),
+                inputStroke = Color.parseColor("#CBD5E1"),
+                chipBg = Color.parseColor("#FFFFFF"),
+                chipStroke = Color.parseColor("#CBD5E1"),
+                danger = Color.parseColor("#DC2626"),
+                dangerSoft = Color.parseColor("#FEE2E2"),
+                gold = Color.parseColor("#D97706"),
+                goldSoft = Color.parseColor("#FEF3C7"),
+                success = Color.parseColor("#059669"),
+                successSoft = Color.parseColor("#D1FAE5")
+            )
+        }
+    }
+
+    private fun roundedBg(fillColor: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+            if (strokeDp > 0 && strokeColor != 0) setStroke(dp(strokeDp), strokeColor)
+        }
+    }
+
+    private fun gradientBg(startColor: Int, endColor: Int, radiusDp: Int): GradientDrawable {
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(startColor, endColor)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    private fun applySavedThemeMode() {
+        val mode = prefs().getInt("theme_mode", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+        if (AppCompatDelegate.getDefaultNightMode() != mode) {
+            AppCompatDelegate.setDefaultNightMode(mode)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        applySavedThemeMode()
         super.onCreate(savedInstanceState)
         db = DatabaseHelper.getInstance(this)
-        title = "راصد القروبات — الحذيفي"
+        ui = buildPalette()
 
-        val root = LinearLayout(this).apply {
+        val outerRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20, 14, 20, 10)
+            setBackgroundColor(ui.bg)
         }
 
-        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnAuto = Button(this).apply {
-            text = "▶ تشغيل الطيار الآلي"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
+        // ====== 1. Royal Blue Header Banner ======
+        val headerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(ui.headerStart, ui.headerEnd)
+            ).apply {
+                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dp(22).toFloat(), dp(22).toFloat(), dp(22).toFloat(), dp(22).toFloat())
+            }
+            elevation = dp(4).toFloat()
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val appTitleTv = TextView(this).apply {
+            text = "راصد القروبات — الحذيفي"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val appSubTv = TextView(this).apply {
+            text = "الإصدار 2.8 • فحص شامل ودقيق"
+            setTextColor(Color.parseColor("#BFDBFE"))
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, 0)
+        }
+        titleCol.addView(appTitleTv)
+        titleCol.addView(appSubTv)
+
+        alertBtn = TextView(this).apply {
+            text = "🔔"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            background = roundedBg(Color.parseColor("#26FFFFFF"), 14, Color.parseColor("#44FFFFFF"), 1)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener { showAlertsDialog() }
+        }
+
+        val btnMenu = TextView(this).apply {
+            text = "⚙️ الإدارة"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = roundedBg(Color.parseColor("#26FFFFFF"), 14, Color.parseColor("#44FFFFFF"), 1)
+            setOnClickListener { showToolsMenu() }
+        }
+
+        headerBox.addView(titleCol)
+        headerBox.addView(alertBtn)
+        headerBox.addView(btnMenu)
+        outerRoot.addView(headerBox)
+
+        // ====== Content Body Container ======
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        // ====== 2. Compact Live Stats Dashboard (3 Clickable Cards) ======
+        val statsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        fun makeStatCard(label: String, accentColor: Int, onClick: () -> Unit): Pair<LinearLayout, TextView> {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = roundedBg(ui.cardBg, 14, ui.cardStroke, 1)
+                elevation = dp(1).toFloat()
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+                setOnClickListener { onClick() }
+            }
+            val valTv = TextView(this).apply {
+                text = "0"
+                setTextColor(accentColor)
+                textSize = 17f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }
+            val lblTv = TextView(this).apply {
+                text = label
+                setTextColor(ui.textMuted)
+                textSize = 11f
+                gravity = Gravity.CENTER
+            }
+            card.addView(valTv)
+            card.addView(lblTv)
+            return card to valTv
+        }
+
+        val (totalCard, totalTv) = makeStatCard("الإجمالي", ui.primary) {
+            onlySavedMode = false
+            onlyProtectedMode = false
+            selectedDateFilter = "الكل"
+            dateSpinner.setSelection(0)
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        val (todayCard, todayTv) = makeStatCard("اليوم", ui.success) {
+            onlySavedMode = false
+            onlyProtectedMode = false
+            selectedDateFilter = "اليوم"
+            dateSpinner.setSelection(2)
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        val (savedCard, savedTv) = makeStatCard("المفضلة ⭐", ui.gold) {
+            onlySavedMode = !onlySavedMode
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        statTotalVal = totalTv
+        statTodayVal = todayTv
+        statSavedVal = savedTv
+        statsRow.addView(totalCard)
+        statsRow.addView(todayCard)
+        statsRow.addView(savedCard)
+
+        // ====== 3. Primary Autopilot CTA Button ======
+        btnAuto = TextView(this).apply {
+            text = "▶   تشغيل الطيار الآلي"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            elevation = dp(3).toFloat()
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
             setOnClickListener {
                 val svc = WhatsAppAccessibilityService.instance
                 if (svc == null) {
@@ -123,22 +397,24 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        alertBtn = Button(this).apply {
-            text = "🔔"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.6f)
-            setOnClickListener { showAlertsDialog() }
-        }
-        val btnMenu = Button(this).apply {
-            text = "⚙️ الإدارة"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
-            setOnClickListener { showToolsMenu() }
-        }
-        topRow.addView(btnAuto); topRow.addView(alertBtn); topRow.addView(btnMenu)
+        updateAutoButtonText(WhatsAppAccessibilityService.isRunning)
 
-        val togglesRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // ====== 4. Compact Safety Toggles Container ======
+        val togglesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = roundedBg(ui.cardBg, 12, ui.cardStroke, 1)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val cbTint = ColorStateList.valueOf(ui.primary)
         val swClear = CheckBox(this).apply {
             text = "حذف الدردشة فوراً"
             textSize = 12f
+            setTextColor(ui.textSecondary)
+            buttonTintList = cbTint
             isChecked = prefs().getBoolean("auto_clear_chat", false)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnCheckedChangeListener { _, checked -> prefs().edit().putBoolean("auto_clear_chat", checked).apply() }
@@ -146,15 +422,27 @@ class MainActivity : AppCompatActivity() {
         val swDead = CheckBox(this).apply {
             text = "تنظيف المغلقة/المطرود"
             textSize = 12f
+            setTextColor(ui.textSecondary)
+            buttonTintList = cbTint
             isChecked = prefs().getBoolean("auto_clean_dead", false)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnCheckedChangeListener { _, checked -> prefs().edit().putBoolean("auto_clean_dead", checked).apply() }
         }
-        togglesRow.addView(swClear); togglesRow.addView(swDead)
+        togglesRow.addView(swClear)
+        togglesRow.addView(swDead)
 
+        // ====== 5. Rounded Search Box ======
         searchInput = EditText(this).apply {
             hint = "🔍 ابحث باسم القروب أو الرابط..."
-            textSize = 14f
+            setTextColor(ui.textPrimary)
+            setHintTextColor(ui.textMuted)
+            textSize = 13.5f
+            setSingleLine(true)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = roundedBg(ui.inputBg, 14, ui.inputStroke, 1)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
@@ -165,64 +453,98 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        categorySpinner = Spinner(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        dateSpinner = Spinner(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        filterRow.addView(categorySpinner); filterRow.addView(dateSpinner)
-
-        val quickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnSaved = Button(this).apply {
-            text = "المحفوظة ⭐"
-            textSize = 11f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                onlySavedMode = !onlySavedMode
-                text = if (onlySavedMode) "الكل" else "المحفوظة ⭐"
-                selectedIds.clear()
-                refreshUI()
+        // ====== 6. Styled Filter Spinners ======
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
             }
         }
-        val btnProt = Button(this).apply {
-            text = "المحمية 🔒"
-            textSize = 11f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                onlyProtectedMode = !onlyProtectedMode
-                text = if (onlyProtectedMode) "الكل" else "المحمية 🔒"
-                selectedIds.clear()
-                refreshUI()
-            }
-        }
-        val btnSelectAll = Button(this).apply {
-            text = "تحديد الكل"
-            textSize = 11f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                if (selectedIds.size == currentLinks.size && currentLinks.isNotEmpty()) selectedIds.clear()
-                else {
-                    selectedIds.clear()
-                    selectedIds.addAll(currentLinks.map { it.id })
+        fun wrapSpinner(sp: Spinner, marginEndDp: Int): FrameLayout {
+            return FrameLayout(this).apply {
+                background = roundedBg(ui.inputBg, 12, ui.inputStroke, 1)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(marginEndDp)
                 }
-                refreshUI()
+                addView(sp, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
             }
         }
-        quickRow.addView(btnSaved); quickRow.addView(btnProt); quickRow.addView(btnSelectAll)
+        categorySpinner = Spinner(this)
+        dateSpinner = Spinner(this)
+        filterRow.addView(wrapSpinner(categorySpinner, 6))
+        filterRow.addView(wrapSpinner(dateSpinner, 0))
 
+        // ====== 7. Quick Filter Chips ======
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        fun makeChip(label: String, marginEndDp: Int, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(marginEndDp)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+        btnSavedChip = makeChip("المفضلة ⭐", 6) {
+            onlySavedMode = !onlySavedMode
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        btnProtChip = makeChip("المحمية 🔒", 6) {
+            onlyProtectedMode = !onlyProtectedMode
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        btnSelectAllChip = makeChip("تحديد الكل", 0) {
+            if (selectedIds.size == currentLinks.size && currentLinks.isNotEmpty()) selectedIds.clear()
+            else {
+                selectedIds.clear()
+                selectedIds.addAll(currentLinks.map { it.id })
+            }
+            refreshUI()
+        }
+        quickRow.addView(btnSavedChip)
+        quickRow.addView(btnProtChip)
+        quickRow.addView(btnSelectAllChip)
+        updateQuickChipsStyle()
+
+        // ====== 8. Batch Actions Bar ======
         batchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = roundedBg(ui.primarySoft, 12, ui.primary, 1)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
         }
-        fun batchBtn(t: String, act: () -> Unit) = Button(this).apply {
-            text = t; textSize = 10f
-            setPadding(4, 4, 4, 4)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        fun batchBtn(t: String, textColor: Int, bgColor: Int, act: () -> Unit) = TextView(this).apply {
+            text = t
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textColor)
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(7), dp(4), dp(7))
+            background = roundedBg(bgColor, 10)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
             setOnClickListener { act() }
         }
-        batchBar.addView(batchBtn("نسخ") {
+        batchBar.addView(batchBtn("نسخ", Color.WHITE, ui.primary) {
             val chosen = currentLinks.filter { it.id in selectedIds }
             val urls = chosen.joinToString("\n") { it.url }
             copyText(urls)
@@ -230,21 +552,21 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "✅ تم نسخ ${chosen.size} رابط", Toast.LENGTH_SHORT).show()
             selectedIds.clear(); refreshUI()
         })
-        batchBar.addView(batchBtn("حفظ ⭐") {
+        batchBar.addView(batchBtn("حفظ ⭐", ui.gold, ui.goldSoft) {
             val chosen = currentLinks.filter { it.id in selectedIds }
             chosen.forEach { db.setSaved(it.id, true) }
             selectedIds.clear()
             Toast.makeText(this, "⭐ تم حفظ ${chosen.size} رابط", Toast.LENGTH_SHORT).show()
             refreshUI()
         })
-        batchBar.addView(batchBtn("نقل") {
+        batchBar.addView(batchBtn("نقل", ui.textPrimary, ui.cardBg) {
             showBatchMoveCategoryDialog()
         })
-        batchBar.addView(batchBtn("مشاركة") {
+        batchBar.addView(batchBtn("مشاركة", ui.textPrimary, ui.cardBg) {
             val txt = currentLinks.filter { it.id in selectedIds }.joinToString("\n\n") { "${it.name}\n${it.url}" }
             shareText(txt, "روابط محددة - راصد الحذيفي")
         })
-        batchBar.addView(batchBtn("حذف") {
+        batchBar.addView(batchBtn("حذف", ui.danger, ui.dangerSoft) {
             val chosenIds = currentLinks.filter { it.id in selectedIds }.map { it.id }
             var skipped = 0
             for (id in chosenIds) {
@@ -255,26 +577,45 @@ class MainActivity : AppCompatActivity() {
             refreshUI()
         })
 
-        statsText = TextView(this).apply { textSize = 13f; setPadding(4, 4, 4, 6) }
+        // ====== 9. Active Filter Summary ======
+        statsText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ui.textMuted)
+            setPadding(dp(4), dp(2), dp(4), dp(6))
+        }
 
+        // ====== 10. Modern Card ListView ======
         linkAdapter = LinkAdapter()
         listView = ListView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            dividerHeight = 14
+            divider = ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(10)
+            clipToPadding = false
+            setPadding(0, dp(2), 0, dp(8))
             adapter = linkAdapter
         }
 
         val copyright = TextView(this).apply {
             text = "© جميع الحقوق محفوظة — خالد الحذيفي"
-            textSize = 12f
+            textSize = 11.5f
+            setTextColor(ui.textMuted)
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 2)
+            setPadding(0, dp(6), 0, dp(2))
         }
 
-        root.addView(topRow); root.addView(togglesRow); root.addView(searchInput)
-        root.addView(filterRow); root.addView(quickRow); root.addView(batchBar)
-        root.addView(statsText); root.addView(listView); root.addView(copyright)
-        setContentView(root)
+        body.addView(statsRow)
+        body.addView(btnAuto)
+        body.addView(togglesRow)
+        body.addView(searchInput)
+        body.addView(filterRow)
+        body.addView(quickRow)
+        body.addView(batchBar)
+        body.addView(statsText)
+        body.addView(listView)
+        body.addView(copyright)
+
+        outerRoot.addView(body)
+        setContentView(outerRoot)
 
         setupSpinners()
         DatabaseHelper.onDataChanged = { runOnUiThread { refreshUI() } }
@@ -290,7 +631,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateAutoButtonText(running: Boolean) {
-        btnAuto.text = if (running) "⏹ إيقاف الطيار الآلي" else "▶ تشغيل الطيار الآلي"
+        if (running) {
+            btnAuto.text = "⏹   إيقاف الطيار الآلي"
+            btnAuto.background = gradientBg(Color.parseColor("#B91C1C"), Color.parseColor("#EF4444"), 16)
+        } else {
+            btnAuto.text = "▶   تشغيل الطيار الآلي"
+            btnAuto.background = gradientBg(ui.headerStart, ui.headerEnd, 16)
+        }
+    }
+
+    private fun updateQuickChipsStyle() {
+        btnSavedChip.text = if (onlySavedMode) "⭐ المفضلة (مفعّل)" else "المفضلة ⭐"
+        btnSavedChip.setTextColor(if (onlySavedMode) Color.WHITE else ui.textSecondary)
+        btnSavedChip.background = if (onlySavedMode) roundedBg(ui.primary, 12) else roundedBg(ui.chipBg, 12, ui.chipStroke, 1)
+
+        btnProtChip.text = if (onlyProtectedMode) "🔒 المحمية (مفعّل)" else "المحمية 🔒"
+        btnProtChip.setTextColor(if (onlyProtectedMode) Color.WHITE else ui.textSecondary)
+        btnProtChip.background = if (onlyProtectedMode) roundedBg(ui.primary, 12) else roundedBg(ui.chipBg, 12, ui.chipStroke, 1)
+
+        val allSelected = selectedIds.size == currentLinks.size && currentLinks.isNotEmpty()
+        btnSelectAllChip.text = if (allSelected) "إلغاء التحديد" else "تحديد الكل"
+        btnSelectAllChip.setTextColor(if (allSelected) Color.WHITE else ui.textSecondary)
+        btnSelectAllChip.background = if (allSelected) roundedBg(ui.primaryDark, 12) else roundedBg(ui.chipBg, 12, ui.chipStroke, 1)
     }
 
     private fun showWhatsAppTargetDialog(svc: WhatsAppAccessibilityService) {
@@ -329,6 +691,7 @@ class MainActivity : AppCompatActivity() {
         categorySpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
         categorySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                (v as? TextView)?.setTextColor(ui.textPrimary)
                 if (selectedCategory != cats[pos]) {
                     selectedCategory = cats[pos]
                     selectedIds.clear()
@@ -342,6 +705,7 @@ class MainActivity : AppCompatActivity() {
         dateSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, dates)
         dateSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                (v as? TextView)?.setTextColor(ui.textPrimary)
                 if (selectedDateFilter != dates[pos]) {
                     selectedDateFilter = dates[pos]
                     selectedIds.clear()
@@ -355,14 +719,22 @@ class MainActivity : AppCompatActivity() {
     private fun refreshUI() {
         val lastRun = prefs().getLong("last_run_id", 0)
         currentLinks = db.getLinks(selectedCategory, searchInput.text.toString(), onlySavedMode, onlyProtectedMode, selectedDateFilter, lastRun)
-        // الإبقاء فقط على الروابط الظاهرة حالياً ضمن التحديد لضمان عدم تنفيذ أي إجراء على رابط مخفي
         val visibleIds = currentLinks.map { it.id }.toHashSet()
         selectedIds.retainAll(visibleIds)
 
-        statsText.text = "القسم: $selectedCategory | التاريخ: $selectedDateFilter | العدد: ${currentLinks.size}"
+        // تحديث لوحة الإحصائيات الحية
+        val allCount = db.getLinks("الكل", "", false, false, "الكل", lastRun).size
+        val todayCount = db.getLinks("الكل", "", false, false, "اليوم", lastRun).size
+        val savedCount = db.getLinks("الكل", "", true, false, "الكل", lastRun).size
+        statTotalVal.text = allCount.toString()
+        statTodayVal.text = todayCount.toString()
+        statSavedVal.text = savedCount.toString()
+
+        statsText.text = "المعروض: ${currentLinks.size} رابط  •  القسم: $selectedCategory  •  التاريخ: $selectedDateFilter"
         batchBar.visibility = if (selectedIds.isNotEmpty()) View.VISIBLE else View.GONE
         val alertsCount = db.getActiveAlerts().size
-        alertBtn.text = if (alertsCount > 0) "🔔$alertsCount" else "🔔"
+        alertBtn.text = if (alertsCount > 0) "🔔 $alertsCount" else "🔔"
+        updateQuickChipsStyle()
         linkAdapter.notifyDataSetChanged()
     }
 
@@ -383,8 +755,27 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showThemeDialog() {
+        val modes = arrayOf("تلقائي حسب النظام 📱", "الوضع النهاري (أزرق ملكي فاتح) ☀️", "الوضع الليلي (أزرق ملكي داكن) 🌙")
+        val values = intArrayOf(
+            AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
+            AppCompatDelegate.MODE_NIGHT_NO,
+            AppCompatDelegate.MODE_NIGHT_YES
+        )
+        val cur = prefs().getInt("theme_mode", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+        val checkedIdx = values.indexOf(cur).let { if (it >= 0) it else 0 }
+        AlertDialog.Builder(this)
+            .setTitle("مظهر التطبيق (الثيم الأزرق الملكي)")
+            .setSingleChoiceItems(modes, checkedIdx) { d, w ->
+                prefs().edit().putInt("theme_mode", values[w]).apply()
+                AppCompatDelegate.setDefaultNightMode(values[w])
+                d.dismiss()
+            }.show()
+    }
+
     private fun showToolsMenu() {
         val options = arrayOf(
+            "🎨 مظهر التطبيق (نهاري / ليلي / تلقائي)",
             "⚡ مستوى سرعة الطيار الآلي",
             "⏳ مدة حذف القروبات المغلقة (أسبوع / أسبوعين)",
             "🚫 إدارة القائمة السوداء",
@@ -401,23 +792,24 @@ class MainActivity : AppCompatActivity() {
             .setTitle("إدارة راصد القروبات — الحذيفي")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showSpeedDialog()
-                    1 -> showClosedDaysDialog()
-                    2 -> showBlacklistDialog()
-                    3 -> showAddCategoryDialog()
-                    4 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    5 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    6 -> {
+                    0 -> showThemeDialog()
+                    1 -> showSpeedDialog()
+                    2 -> showClosedDaysDialog()
+                    3 -> showBlacklistDialog()
+                    4 -> showAddCategoryDialog()
+                    5 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    6 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    7 -> {
                         if (currentLinks.isEmpty()) {
                             Toast.makeText(this, "لا توجد روابط للتصدير", Toast.LENGTH_SHORT).show()
                         } else {
                             saveCategoryTxtLauncher.launch("rased_${fileDateFmt.format(Date())}.txt")
                         }
                     }
-                    7 -> shareText(currentLinks.joinToString("\n\n") { "${it.name}\n${it.url}" }, "روابط $selectedCategory")
-                    8 -> importTxtLauncher.launch("text/*")
-                    9 -> saveBackupJsonLauncher.launch("rased_backup_${fileDateFmt.format(Date())}.json")
-                    10 -> restoreBackupLauncher.launch("*/*")
+                    8 -> shareText(currentLinks.joinToString("\n\n") { "${it.name}\n${it.url}" }, "روابط $selectedCategory")
+                    9 -> importTxtLauncher.launch("text/*")
+                    10 -> saveBackupJsonLauncher.launch("rased_backup_${fileDateFmt.format(Date())}.json")
+                    11 -> restoreBackupLauncher.launch("*/*")
                 }
             }.show()
     }
@@ -528,22 +920,32 @@ class MainActivity : AppCompatActivity() {
         override fun getView(pos: Int, cv: View?, parent: ViewGroup?): View {
             val item = currentLinks[pos]
             val isNew = (System.currentTimeMillis() - item.timestamp) < 24L * 60 * 60 * 1000
+            val isSelected = item.id in selectedIds
 
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(20, 16, 20, 12)
-                background = GradientDrawable().apply { cornerRadius = 18f; setStroke(2, Color.GRAY) }
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                elevation = dp(2).toFloat()
+                background = roundedBg(
+                    fillColor = if (isSelected) ui.primarySoft else ui.cardBg,
+                    radiusDp = 16,
+                    strokeColor = if (isSelected) ui.primary else ui.cardStroke,
+                    strokeDp = if (isSelected) 2 else 1
+                )
             }
 
+            // Header Row: Checkbox + Group Name + Status Badges
             val header = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
             val cb = CheckBox(this@MainActivity).apply {
-                isChecked = item.id in selectedIds
+                isChecked = isSelected
+                buttonTintList = ColorStateList.valueOf(ui.primary)
                 setOnCheckedChangeListener { _, checked ->
                     if (checked) selectedIds.add(item.id) else selectedIds.remove(item.id)
                     batchBar.visibility = if (selectedIds.isNotEmpty()) View.VISIBLE else View.GONE
+                    updateQuickChipsStyle()
                 }
             }
             val badges = buildString {
@@ -553,37 +955,97 @@ class MainActivity : AppCompatActivity() {
             }
             val titleTv = TextView(this@MainActivity).apply {
                 text = "${item.name}$badges"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-            }
-            header.addView(cb); header.addView(titleTv)
-
-            val metaTv = TextView(this@MainActivity).apply {
-                text = "القسم: ${item.category} | ${dateFmt.format(Date(item.timestamp))}\n${item.url}"
-                textSize = 12f
-                setPadding(0, 4, 0, 8)
-            }
-
-            val actions = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            fun btn(lbl: String, fn: () -> Unit) = Button(this@MainActivity).apply {
-                text = lbl; textSize = 10f
-                setPadding(2, 4, 2, 4)
+                setTextColor(ui.textPrimary)
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT_BOLD
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            header.addView(cb)
+            header.addView(titleTv)
+
+            // Meta Row: Category Pill + Timestamp
+            val metaRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            val catBadge = TextView(this@MainActivity).apply {
+                text = item.category
+                setTextColor(ui.primary)
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+                background = roundedBg(ui.primarySoft, 10)
+            }
+            val dateTv = TextView(this@MainActivity).apply {
+                text = "  •  ${dateFmt.format(Date(item.timestamp))}"
+                setTextColor(ui.textMuted)
+                textSize = 11f
+            }
+            metaRow.addView(catBadge)
+            metaRow.addView(dateTv)
+
+            // URL Preview
+            val urlTv = TextView(this@MainActivity).apply {
+                text = item.url
+                setTextColor(ui.accent)
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(4), dp(2), dp(4), dp(10))
+            }
+
+            // Styled Action Pills Row
+            val actions = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            fun pillBtn(lbl: String, textColor: Int, bgColor: Int, fn: () -> Unit) = TextView(this@MainActivity).apply {
+                text = lbl
+                setTextColor(textColor)
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(7), dp(4), dp(7))
+                background = roundedBg(bgColor, 10)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                }
                 setOnClickListener { fn() }
             }
 
-            actions.addView(btn("نسخ") { copyText(item.url); db.markCopied(item.id) })
-            actions.addView(btn("فتح") { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.url))) })
-            actions.addView(btn(if (item.isSaved) "⭐" else "حفظ") { db.toggleSaved(item.id, item.isSaved) })
-            actions.addView(btn(if (item.isProtected) "🔒" else "حماية") { db.toggleProtected(item.id, item.isProtected) })
-            actions.addView(btn("نقل") { showMoveCategoryDialog(item) })
-            actions.addView(btn("حذف") {
+            actions.addView(pillBtn("فتح", Color.WHITE, ui.primary) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.url)))
+            })
+            actions.addView(pillBtn("نسخ", ui.primary, ui.primarySoft) {
+                copyText(item.url)
+                db.markCopied(item.id)
+                Toast.makeText(this@MainActivity, "✅ تم نسخ الرابط", Toast.LENGTH_SHORT).show()
+            })
+            actions.addView(pillBtn(
+                if (item.isSaved) "⭐" else "مفضلة",
+                if (item.isSaved) ui.gold else ui.textSecondary,
+                if (item.isSaved) ui.goldSoft else ui.bg
+            ) { db.toggleSaved(item.id, item.isSaved) })
+            actions.addView(pillBtn(
+                if (item.isProtected) "🔒" else "حماية",
+                if (item.isProtected) ui.success else ui.textSecondary,
+                if (item.isProtected) ui.successSoft else ui.bg
+            ) { db.toggleProtected(item.id, item.isProtected) })
+            actions.addView(pillBtn("نقل", ui.textSecondary, ui.bg) {
+                showMoveCategoryDialog(item)
+            })
+            actions.addView(pillBtn("حذف", ui.danger, ui.dangerSoft) {
                 if (!db.deleteLink(item.id, ignoreProtection = false)) {
                     Toast.makeText(this@MainActivity, "🔒 الرابط محمي! أزل الحماية أولاً لحذفه.", Toast.LENGTH_SHORT).show()
                 }
             })
 
-            card.addView(header); card.addView(metaTv); card.addView(actions)
+            card.addView(header)
+            card.addView(metaRow)
+            card.addView(urlTv)
+            card.addView(actions)
             return card
         }
     }

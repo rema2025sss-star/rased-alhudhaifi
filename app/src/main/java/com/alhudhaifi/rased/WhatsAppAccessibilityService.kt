@@ -50,7 +50,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private val visitedInPhase = HashSet<String>()
     private var currentGroupName = ""
     private var scrollsInGroup = 0
-    private var emptyScrollsInGroup = 0
+    private var lastScreenSignature = ""
+    private var unchangedScreenScrolls = 0
     private var emptyListScrolls = 0
     private var totalFoundThisRun = 0
     private var firstFingerprintInGroup = ""
@@ -119,11 +120,13 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 gravity = Gravity.CENTER
                 setPadding(dp(14), dp(9), dp(14), dp(9))
                 elevation = dp(6).toFloat()
-                background = GradientDrawable().apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#1E3A8A"), Color.parseColor("#DC2626"))
+                ).apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(24).toFloat()
-                    setColor(Color.parseColor("#D32F2F"))
-                    setStroke(dp(1), Color.parseColor("#99FFFFFF"))
+                    cornerRadius = dp(26).toFloat()
+                    setStroke(dp(1), Color.parseColor("#CC93C5FD"))
                 }
             }
 
@@ -246,7 +249,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         visitedInPhase.clear()
         emptyListScrolls = 0
         scrollsInGroup = 0
-        emptyScrollsInGroup = 0
+        lastScreenSignature = ""
+        unchangedScreenScrolls = 0
         firstFingerprintInGroup = ""
         phase = Phase.SELECT_GROUPS_TAB
 
@@ -316,7 +320,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     visitedInPhase.add(title)
                     currentGroupName = title
                     scrollsInGroup = 0
-                    emptyScrollsInGroup = 0
+                    lastScreenSignature = ""
+                    unchangedScreenScrolls = 0
                     readMoreClicksOnScreen = 0
                     firstFingerprintInGroup = ""
                     emptyListScrolls = 0
@@ -406,18 +411,25 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 }
 
                 val cp = db.getCheckpoint(cpKey(currentGroupName))
-                val (added, hitCheckpoint, latestFp) = scanVisibleMessagesWithCheckpoint(root, cp?.lastFingerprint ?: "")
-                if (added > 0) {
-                    totalFoundThisRun += added
+                val scanResult = scanVisibleMessagesWithCheckpoint(root, cp?.lastFingerprint ?: "")
+                if (scanResult.added > 0) {
+                    totalFoundThisRun += scanResult.added
                     updateFloatingCount()
                 }
-                if ((scrollsInGroup == 0 || firstFingerprintInGroup.isEmpty()) && latestFp.isNotEmpty()) {
-                    firstFingerprintInGroup = latestFp
+                if ((scrollsInGroup == 0 || firstFingerprintInGroup.isEmpty()) && scanResult.latestFp.isNotEmpty()) {
+                    firstFingerprintInGroup = scanResult.latestFp
                 }
-                if (added == 0) emptyScrollsInGroup++ else emptyScrollsInGroup = 0
 
-                val maxScrolls = if (cp == null || !cp.isCompleted) 6 else 3
-                if (hitCheckpoint || emptyScrollsInGroup >= 2 || scrollsInGroup >= maxScrolls) {
+                // كشف الوصول الحقيقي لأول رسالة في القروب (عدم تغيّر محتوى الشاشة بعد التمرير أو ظهور رسالة التشفير/الإنشاء)
+                if (scanResult.screenSignature.isNotEmpty() && scanResult.screenSignature == lastScreenSignature) {
+                    unchangedScreenScrolls++
+                } else {
+                    lastScreenSignature = scanResult.screenSignature
+                    unchangedScreenScrolls = 0
+                }
+
+                val reachedGroupTop = scanResult.reachedTopBanner || unchangedScreenScrolls >= 2
+                if (scanResult.hitCheckpoint || reachedGroupTop) {
                     finishCurrentGroup(root)
                 } else {
                     scrollsInGroup++
@@ -723,11 +735,39 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return added
     }
 
-    private fun scanVisibleMessagesWithCheckpoint(root: AccessibilityNodeInfo, targetFp: String): Triple<Int, Boolean, String> {
+    private data class ScanResult(
+        val added: Int,
+        val hitCheckpoint: Boolean,
+        val latestFp: String,
+        val screenSignature: String,
+        val reachedTopBanner: Boolean
+    )
+
+    private fun isTopOfGroupBanner(text: String): Boolean {
+        val topMarkers = listOf(
+            "الرسائل والمكالمات مشفرة",
+            "Messages and calls are end-to-end encrypted",
+            "أنشأت المجموعة",
+            "أنشأ المجموعة",
+            "created group",
+            "created this group"
+        )
+        return topMarkers.any { text.contains(it, ignoreCase = true) }
+    }
+
+    private fun scanVisibleMessagesWithCheckpoint(root: AccessibilityNodeInfo, targetFp: String): ScanResult {
         var added = 0
         var hit = false
         var latestFp = ""
+        var reachedTop = false
+        val sigBuilder = StringBuilder()
+
         traverseMessages(root) { txt ->
+            if (isTopOfGroupBanner(txt)) reachedTop = true
+            val compact = txt.replace(Regex("""\s+"""), " ").trim()
+            if (compact.isNotEmpty()) {
+                sigBuilder.append(compact.take(50)).append("|")
+            }
             val fp = buildMessageFingerprint(txt)
             if (fp.isNotEmpty()) {
                 // العناصر مرتبة من الأعلى (الأقدم) إلى الأسفل (الأحدث)، لذا التحديث المستمر يلتقط بصمة أحدث رسالة بالأسفل
@@ -738,7 +778,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 added += SmartEngine.processMessageBlock(db, txt, currentRunId)
             }
         }
-        return Triple(added, hit, latestFp)
+        return ScanResult(added, hit, latestFp, sigBuilder.toString(), reachedTop)
     }
 
     private fun traverseMessages(root: AccessibilityNodeInfo?, onBlock: (String) -> Unit) {

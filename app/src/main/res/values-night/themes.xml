@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RasedRoyalBlue" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/royal_blue_light</item>
+        <item name="colorPrimaryDark">@color/night_status</item>
+        <item name="colorAccent">@color/royal_blue_accent</item>
+        <item name="android:statusBarColor">@color/night_status</item>
+        <item name="android:navigationBarColor">@color/night_bg</item>
+        <item name="android:windowBackground">@color/night_bg</item>
+    </style>
+</resources>
