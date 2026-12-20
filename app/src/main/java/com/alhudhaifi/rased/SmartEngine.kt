@@ -3,17 +3,73 @@ package com.alhudhaifi.rased
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 object SmartEngine {
 
-    private val executor = Executors.newFixedThreadPool(4)
+    // رد نداء لإرسال إشعار فوري عند التقاط رابط عالي التطابق مع اهتمامات المفضلة
+    var onHighInterestLinkFound: ((name: String, url: String, category: String) -> Unit)? = null
 
-    private val groupRegex = Regex("""https?://(?:www\.)?chat\.whatsapp\.com/\s*([A-Za-z0-9_-]{20,26})""")
-    private val channelRegex = Regex("""https?://(?:www\.)?whatsapp\.com/channel/\s*([A-Za-z0-9_-]+)""")
-    // يلتقط الأرقام الدولية بكل تنسيقات واتساب (مثل +966 54 323 1484 أو +20 10 1234 5678 أو +1 (555) 123-4567)
+    // منفّذ هادئ (Rate-Limited) حتى لا يقيّد واتساب الطلبات ويعطي نتائج دقيقة لحالة الرابط
+    private val validatorExecutor = Executors.newSingleThreadExecutor()
+    private val isBatchValidating = AtomicBoolean(false)
+
+    private val groupRegex = Regex(
+        """(?:https?://)?(?:www\.)?chat\.whatsapp\.com/[\s\r\n]*([A-Za-z0-9_-]{18,28})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val channelRegex = Regex(
+        """(?:https?://)?(?:www\.)?whatsapp\.com/channel/[\s\r\n]*([A-Za-z0-9_-]{15,60})""",
+        RegexOption.IGNORE_CASE
+    )
     private val intlPhoneRegex = Regex("""\+(?:\s*\d[\s\-\(\)]*){9,15}""")
     private val nonDigitsRegex = Regex("""[^\d]""")
+    private val invisibleCharsRegex = Regex("""[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]""")
+    private val tashkeelAndTatweelRegex = Regex("""[\u064B-\u065F\u0670\u0640]""")
     private val chatExportHeaderRegex = Regex("""(?m)^(?=\[?\d{1,4}[/\-\.]\d{1,2}[/\-\.]\d{2,4})""")
+
+    private val stopWords = setOf(
+        "قروب", "جروب", "مجموعه", "مجموعات", "واتساب", "واتس", "رابط", "روابط",
+        "السعوديه", "سعودي", "سعوديه", "قناه", "قنوات", "مجتمع", "مجتمعات",
+        "للنشر", "الكل", "جديد", "الرسمي", "الرسميه", "بدون", "اسم", "على", "في",
+        "من", "الى", "عن", "مع", "كل", "هذا", "هذه", "انضمام", "دعوه", "whatsapp", "group", "invite"
+    )
+
+    fun cleanInvisibleChars(text: String): String = invisibleCharsRegex.replace(text, "")
+
+    /**
+     * تطبيع النص العربي (Arabic Normalization):
+     * توحيد الهمزات (أ/إ/آ -> ا)، التاء المربوطة (ة -> ه)، الألف المقصورة (ى -> ي)، وحذف التشكيل والمدّ.
+     */
+    fun normalizeArabic(text: String): String {
+        val cleaned = tashkeelAndTatweelRegex.replace(cleanInvisibleChars(text), "")
+        val sb = StringBuilder(cleaned.length)
+        for (ch in cleaned.lowercase()) {
+            when (ch) {
+                'أ', 'إ', 'آ', 'ٱ' -> sb.append('ا')
+                'ة' -> sb.append('ه')
+                'ى' -> sb.append('ي')
+                'ؤ' -> sb.append('و')
+                'ئ' -> sb.append('ي')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString().replace(Regex("""\s+"""), " ").trim()
+    }
+
+    fun extractInviteCode(url: String): String {
+        val g = groupRegex.find(url)
+        if (g != null) return "G:${g.groupValues[1].trim()}"
+        val c = channelRegex.find(url)
+        if (c != null) return "C:${c.groupValues[1].trim()}"
+        return url.trim()
+    }
+
+    fun containsWhatsAppLink(text: String): Boolean {
+        val cleaned = cleanInvisibleChars(text)
+        return cleaned.contains("chat.whatsapp.com", ignoreCase = true) ||
+            cleaned.contains("whatsapp.com/channel", ignoreCase = true)
+    }
 
     private fun normalizeDigits(text: String): String {
         val sb = StringBuilder(text.length)
@@ -35,157 +91,374 @@ object SmartEngine {
             .toList()
     }
 
-    fun isAllowedSender(blockText: String): Boolean {
-        val cleaned = blockText.replace("\u200E", "").replace("\u200F", "")
-        // فحص ترويسة الرسالة أولاً (أول سطرين يظهر فيهما رقم المرسل في واتساب)
-        val header = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(2).joinToString("\n")
-        val headerPhones = extractNormalizedIntlPhones(header)
+    fun isAllowedSender(blockText: String, saudiOnly: Boolean = true): Boolean {
+        if (!saudiOnly) return true
+        val cleaned = cleanInvisibleChars(blockText)
+        val headerLines = cleaned.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.contains("whatsapp.com", ignoreCase = true) && !it.contains("http", ignoreCase = true) }
+            .take(2)
+            .joinToString("\n")
+        val headerPhones = extractNormalizedIntlPhones(headerLines)
         if (headerPhones.isNotEmpty()) {
             return headerPhones.any { it.startsWith("966") }
         }
-        // إذا لم يوجد رقم دولي في الترويسة، نفحص كامل النص؛ وإن لم يوجد أي رقم دولي فالمُرسل مسجل بجهات الاتصال
-        val allPhones = extractNormalizedIntlPhones(cleaned)
-        if (allPhones.isEmpty()) return true
-        return allPhones.any { it.startsWith("966") }
+        return true
     }
 
     fun isBlacklisted(text: String, blacklist: List<String>): Boolean {
-        val lower = text.lowercase()
-        return blacklist.any { it.isNotBlank() && lower.contains(it.lowercase()) }
+        val normText = normalizeArabic(text)
+        if (normText.isEmpty()) return false
+        return blacklist.any {
+            val nw = normalizeArabic(it)
+            nw.isNotEmpty() && normText.contains(nw)
+        }
     }
 
-    fun detectCategory(text: String, categoriesMap: Map<String, List<String>>, isChannel: Boolean): String {
-        if (isChannel) return "قنوات سعودية"
-        val lower = text.lowercase()
-        if (lower.contains("مجتمع") || lower.contains("community")) return "مجتمعات سعودية"
+    fun passesWhitelist(text: String, whitelist: List<String>, whitelistEnabled: Boolean): Boolean {
+        if (!whitelistEnabled || whitelist.isEmpty()) return true
+        val normText = normalizeArabic(text)
+        if (normText.isEmpty()) return false
+        return whitelist.any {
+            val nw = normalizeArabic(it)
+            nw.isNotEmpty() && normText.contains(nw)
+        }
+    }
+
+    /**
+     * التصنيف بناءً على "اسم الرابط نفسه" فقط (مع التطبيع العربي) — مفصول تماماً عن اسم القروب المصدر.
+     */
+    fun detectCategoryByLinkName(linkName: String, categoriesMap: Map<String, List<String>>, linkType: String): String {
+        if (linkType == "channel") return "قنوات سعودية"
+        if (linkType == "community") return "مجتمعات سعودية"
+        val normName = normalizeArabic(linkName)
+        if (normName.isEmpty()) return "أخرى"
+        if (normName.contains("مجتمع") || normName.contains("community")) return "مجتمعات سعودية"
+
         for ((catName, keywords) in categoriesMap) {
             if (catName in listOf("أخرى", "قنوات سعودية", "مجتمعات سعودية") || keywords.isEmpty()) continue
-            if (keywords.any { lower.contains(it.lowercase()) }) return catName
+            if (keywords.any { kw ->
+                val nkw = normalizeArabic(kw)
+                nkw.isNotEmpty() && normName.contains(nkw)
+            }) return catName
         }
         return "أخرى"
     }
 
-    fun processChatExportText(db: DatabaseHelper, fullText: String, runId: Long = 0): Int {
-        val normalized = fullText.replace("\r\n", "\n").replace("\u200E", "").replace("\u200F", "")
+    // --- محرك تعلّم الاهتمامات من المفضلة ⭐ ---
+    fun extractInterestWords(name: String): List<String> {
+        val norm = normalizeArabic(name)
+        return norm.split(Regex("""[^\p{L}\p{N}]+"""))
+            .map { it.trim() }
+            .filter { it.length >= 3 && it !in stopWords }
+            .distinct()
+    }
+
+    fun computeInterestScore(name: String, weights: Map<String, Int>): Int {
+        if (weights.isEmpty()) return 0
+        val words = extractInterestWords(name)
+        var score = 0
+        for (w in words) {
+            score += weights[w] ?: 0
+        }
+        return score
+    }
+
+    fun onFavoriteToggled(db: DatabaseHelper, linkName: String, isNowSaved: Boolean) {
+        val words = extractInterestWords(linkName)
+        if (words.isEmpty()) return
+        db.adjustInterestWeights(words, if (isNowSaved) 2 else -2)
+        val weights = db.getInterestWeights()
+        db.recalculateAllInterestScores { name -> computeInterestScore(name, weights) }
+    }
+
+    fun processChatExportText(
+        db: DatabaseHelper,
+        fullText: String,
+        runId: Long = 0,
+        saudiOnly: Boolean = true,
+        sourceGroup: String = "ملف مستورد",
+        whitelistEnabled: Boolean = false
+    ): Int {
+        val normalized = cleanInvisibleChars(fullText.replace("\r\n", "\n"))
         val blocks = chatExportHeaderRegex.split(normalized).filter { it.isNotBlank() }
         var total = 0
         if (blocks.size <= 1) {
-            total += processMessageBlock(db, normalized, runId)
+            total += processMessageBlock(db, normalized, runId, saudiOnly, sourceGroup, whitelistEnabled)
         } else {
             for (b in blocks) {
-                if (b.contains("whatsapp.com", ignoreCase = true)) {
-                    total += processMessageBlock(db, b, runId)
+                if (containsWhatsAppLink(b)) {
+                    total += processMessageBlock(db, b, runId, saudiOnly, sourceGroup, whitelistEnabled)
                 }
             }
         }
         return total
     }
 
-    fun processMessageBlock(db: DatabaseHelper, blockText: String, runId: Long = 0): Int {
-        if (!isAllowedSender(blockText)) return 0
-        val cleaned = blockText.replace("\u200E", "").replace("\u200F", "")
-        val blacklist = db.getBlacklist()
+    fun processMessageBlock(
+        db: DatabaseHelper,
+        blockText: String,
+        runId: Long = 0,
+        saudiOnly: Boolean = true,
+        sourceGroup: String = "",
+        whitelistEnabled: Boolean = false
+    ): Int {
+        if (!isAllowedSender(blockText, saudiOnly)) return 0
+        val cleaned = cleanInvisibleChars(blockText)
 
-        val totalGroupMatches = groupRegex.findAll(cleaned).count()
-        val totalChannelMatches = channelRegex.findAll(cleaned).count()
-        val totalLinks = totalGroupMatches + totalChannelMatches
+        val groupMatches = groupRegex.findAll(cleaned).toList()
+        val channelMatches = channelRegex.findAll(cleaned).toList()
+        val totalLinks = groupMatches.size + channelMatches.size
         if (totalLinks == 0) return 0
 
+        val blacklist = db.getBlacklist()
         val singleLinkMode = (totalLinks == 1)
         if (singleLinkMode && isBlacklisted(cleaned, blacklist)) return 0
 
-        val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val categories = db.getCategoriesMap()
+        val seenCodes = HashSet<String>()
         var addedCount = 0
 
-        for (i in lines.indices) {
-            val line = lines[i]
-            val prevContext = if (i > 0) "${lines[i - 1]} $line" else line
+        for (m in groupMatches) {
+            val rawCode = m.groupValues[1].trim()
+            val inviteCode = "G:$rawCode"
+            if (rawCode.length < 18 || !seenCodes.add(inviteCode)) continue
 
-            for (m in groupRegex.findAll(line)) {
-                if (!singleLinkMode && isBlacklisted(prevContext, blacklist)) continue
-                val cleanUrl = "https://chat.whatsapp.com/${m.groupValues[1]}"
-                val initCat = detectCategory(prevContext, categories, isChannel = false)
-                val inserted = db.insertLink(
-                    GroupLink(
-                        url = cleanUrl,
-                        name = "جاري جلب الاسم...",
-                        category = initCat,
-                        needsNameRetry = true,
-                        runId = runId
-                    )
-                )
-                if (inserted) {
-                    addedCount++
-                    fetchNameAsync(db, cleanUrl, initCat, isChannel = false)
-                }
-            }
+            val ctxStart = (m.range.first - 90).coerceAtLeast(0)
+            val ctxEnd = (m.range.last + 40).coerceAtMost(cleaned.length)
+            val localContext = cleaned.substring(ctxStart, ctxEnd)
+            if (!singleLinkMode && isBlacklisted(localContext, blacklist)) continue
 
-            for (m in channelRegex.findAll(line)) {
-                if (!singleLinkMode && isBlacklisted(prevContext, blacklist)) continue
-                val cleanUrl = "https://whatsapp.com/channel/${m.groupValues[1]}"
-                val inserted = db.insertLink(
-                    GroupLink(
-                        url = cleanUrl,
-                        name = "جاري جلب اسم القناة...",
-                        category = "قنوات سعودية",
-                        needsNameRetry = true,
-                        runId = runId
-                    )
+            val cleanUrl = "https://chat.whatsapp.com/$rawCode"
+            // يبدأ في قسم "أخرى" مؤقتاً حتى يُجلب اسم الرابط الحقيقي ويُصنّف حسب اسمه فقط
+            val inserted = db.insertLink(
+                GroupLink(
+                    url = cleanUrl,
+                    name = "جاري جلب الاسم...",
+                    category = "أخرى",
+                    needsNameRetry = true,
+                    runId = runId,
+                    inviteCode = inviteCode,
+                    linkType = "group",
+                    status = "PENDING",
+                    sourceGroup = sourceGroup
                 )
-                if (inserted) {
-                    addedCount++
-                    fetchNameAsync(db, cleanUrl, "قنوات سعودية", isChannel = true)
-                }
+            )
+            if (inserted) {
+                addedCount++
+                queueValidateLink(db, cleanUrl, "group", whitelistEnabled)
             }
         }
+
+        for (m in channelMatches) {
+            val rawCode = m.groupValues[1].trim()
+            val inviteCode = "C:$rawCode"
+            if (rawCode.length < 15 || !seenCodes.add(inviteCode)) continue
+
+            val ctxStart = (m.range.first - 90).coerceAtLeast(0)
+            val ctxEnd = (m.range.last + 40).coerceAtMost(cleaned.length)
+            val localContext = cleaned.substring(ctxStart, ctxEnd)
+            if (!singleLinkMode && isBlacklisted(localContext, blacklist)) continue
+
+            val cleanUrl = "https://whatsapp.com/channel/$rawCode"
+            val inserted = db.insertLink(
+                GroupLink(
+                    url = cleanUrl,
+                    name = "جاري جلب اسم القناة...",
+                    category = "قنوات سعودية",
+                    needsNameRetry = true,
+                    runId = runId,
+                    inviteCode = inviteCode,
+                    linkType = "channel",
+                    status = "PENDING",
+                    sourceGroup = sourceGroup
+                )
+            )
+            if (inserted) {
+                addedCount++
+                queueValidateLink(db, cleanUrl, "channel", whitelistEnabled)
+            }
+        }
+
         return addedCount
     }
 
-    fun retryPendingNames(db: DatabaseHelper) {
+    fun retryPendingNames(db: DatabaseHelper, whitelistEnabled: Boolean = false) {
         val pending = db.getPendingNameLinks()
         if (pending.isEmpty()) return
         for (link in pending) {
-            fetchNameAsync(db, link.url, link.category, link.url.contains("/channel/"))
+            queueValidateLink(db, link.url, link.linkType, whitelistEnabled)
         }
     }
 
-    private fun fetchNameAsync(db: DatabaseHelper, url: String, fallbackCat: String, isChannel: Boolean) {
-        executor.execute {
+    /**
+     * فحص صلاحية متدرّج وآمن (Rate-Limited Batch Validator) للروابط المعلقة أو القديمة (> 7 أيام).
+     */
+    fun validateStaleOrPendingLinks(
+        db: DatabaseHelper,
+        whitelistEnabled: Boolean = false,
+        olderThanDays: Int = 7,
+        onFinished: ((checked: Int, valid: Int, expired: Int) -> Unit)? = null
+    ) {
+        if (!isBatchValidating.compareAndSet(false, true)) return
+        val cutoff = System.currentTimeMillis() - (olderThanDays * 24L * 60 * 60 * 1000)
+        validatorExecutor.execute {
+            var checked = 0
+            var valid = 0
+            var expired = 0
             try {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android 14; Mobile)")
-                conn.connectTimeout = 7000
-                conn.readTimeout = 7000
-                val html = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
-
-                val titleMatch = Regex("""<meta\s+property="og:title"\s+content="([^"]+)"""").find(html)
-                val fetched = titleMatch?.groupValues?.get(1)?.trim()
-                    ?.replace("&amp;", "&")
-                    ?.replace("&#039;", "'") ?: ""
-
-                if (fetched.isBlank() || fetched.equals("WhatsApp Group Invite", true)) {
-                    db.updateLinkNameAndCategory(url, if (isChannel) "قناة واتساب" else "قروب بدون اسم", fallbackCat, false)
-                    return@execute
+                val targets = db.getLinksNeedingValidation(cutoff)
+                for (link in targets) {
+                    val result = validateSingleLinkSync(db, link.url, link.linkType, whitelistEnabled)
+                    checked++
+                    if (result == "VALID") valid++
+                    else if (result == "EXPIRED") expired++
+                    try { Thread.sleep(650L) } catch (_: InterruptedException) {}
                 }
-
-                if (isBlacklisted(fetched, db.getBlacklist())) {
-                    db.deleteByUrl(url)
-                    return@execute
-                }
-
-                val betterCat = detectCategory(fetched, db.getCategoriesMap(), isChannel)
-                val finalCat = if (betterCat != "أخرى") betterCat else fallbackCat
-                db.updateLinkNameAndCategory(url, fetched, finalCat, false)
-            } catch (_: Exception) {
-                db.updateLinkNameAndCategory(url, "بانتظار الإنترنت لجلب الاسم", fallbackCat, true)
-                val pendingCount = db.getPendingNameLinks().size
-                db.addAlert(
-                    "مهمة مؤجلة: جلب أسماء روابط",
-                    "يوجد ($pendingCount) رابط بانتظار توفر الإنترنت لجلب أسمائها؛ ستُحدّث تلقائياً عند الاتصال."
-                )
+            } finally {
+                isBatchValidating.set(false)
+                onFinished?.invoke(checked, valid, expired)
             }
         }
+    }
+
+    private fun queueValidateLink(db: DatabaseHelper, url: String, initialType: String, whitelistEnabled: Boolean) {
+        validatorExecutor.execute {
+            validateSingleLinkSync(db, url, initialType, whitelistEnabled)
+            try { Thread.sleep(550L) } catch (_: InterruptedException) {}
+        }
+    }
+
+    private fun validateSingleLinkSync(
+        db: DatabaseHelper,
+        url: String,
+        initialType: String,
+        whitelistEnabled: Boolean
+    ): String {
+        val now = System.currentTimeMillis()
+        try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android 14; Mobile)")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            val code = conn.responseCode
+            if (code == 404 || code == 410) {
+                conn.disconnect()
+                db.updateLinkValidation(url, "رابط منتهي أو ملغى", "أخرى", initialType, "EXPIRED", false, 0, now)
+                return "EXPIRED"
+            }
+
+            val html = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val titleMatch = Regex("""<meta\s+property="og:title"\s+content="([^"]+)"""").find(html)
+            val fetched = titleMatch?.groupValues?.get(1)?.trim()
+                ?.replace("&amp;", "&")
+                ?.replace("&#039;", "'")
+                ?.replace("&quot;", "\"") ?: ""
+
+            val lowerHtml = html.lowercase()
+            val isGenericOrEmpty = fetched.isBlank() ||
+                fetched.equals("WhatsApp Group Invite", true) ||
+                fetched.equals("WhatsApp", true) ||
+                fetched.equals("Share on WhatsApp", true)
+
+            if (isGenericOrEmpty) {
+                val isChannel = initialType == "channel" || url.contains("/channel/")
+                db.updateLinkValidation(
+                    url = url,
+                    newName = if (isChannel) "قناة غير متاحة" else "رابط منتهي أو ملغى",
+                    newCategory = if (isChannel) "قنوات سعودية" else "أخرى",
+                    linkType = if (isChannel) "channel" else initialType,
+                    status = "EXPIRED",
+                    needsRetry = false,
+                    interestScore = 0,
+                    validatedAt = now
+                )
+                return "EXPIRED"
+            }
+
+            // فحص القائمة السوداء والبيضاء على الاسم الحقيقي للرابط (مع التطبيع العربي)
+            if (isBlacklisted(fetched, db.getBlacklist())) {
+                db.deleteByUrl(url)
+                return "BLACKLISTED"
+            }
+            if (!passesWhitelist(fetched, db.getWhitelist(), whitelistEnabled)) {
+                db.deleteByUrl(url)
+                return "FILTERED"
+            }
+
+            // كشف النوع الدقيق: قناة / مجتمع / قروب
+            val detectedType = when {
+                initialType == "channel" || url.contains("/channel/") -> "channel"
+                fetched.contains("مجتمع") || fetched.contains("community", ignoreCase = true) ||
+                    lowerHtml.contains("whatsapp community") -> "community"
+                else -> "group"
+            }
+
+            // التصنيف بناءً على "اسم الرابط الحقيقي" فقط مع التطبيع العربي
+            val finalCat = detectCategoryByLinkName(fetched, db.getCategoriesMap(), detectedType)
+            val score = computeInterestScore(fetched, db.getInterestWeights())
+
+            db.updateLinkValidation(
+                url = url,
+                newName = fetched,
+                newCategory = finalCat,
+                linkType = detectedType,
+                status = "VALID",
+                needsRetry = false,
+                interestScore = score,
+                validatedAt = now
+            )
+            return "VALID"
+        } catch (_: Exception) {
+            db.updateLinkValidation(
+                url = url,
+                newName = "بانتظار الإنترنت للفحص",
+                newCategory = if (initialType == "channel") "قنوات سعودية" else "أخرى",
+                linkType = initialType,
+                status = "PENDING",
+                needsRetry = true,
+                interestScore = 0,
+                validatedAt = 0L
+            )
+            val pendingCount = db.getPendingNameLinks().size
+            db.addAlert(
+                "مهمة مؤجلة: فحص وجلب أسماء روابط",
+                "يوجد ($pendingCount) رابط بانتظار توفر الإنترنت لفحص صلاحيتها وجلب أسمائها تلقائياً."
+            )
+            return "PENDING"
+        }
+    }
+
+    fun buildCsvContent(links: List<GroupLink>, dateFormatter: (Long) -> String): String {
+        fun esc(s: String): String {
+            val cleaned = s.replace("\"", "\"\"")
+            return "\"$cleaned\""
+        }
+        val sb = StringBuilder()
+        // UTF-8 BOM لفتح الملف باللغة العربية بشكل سليم في Excel
+        sb.append('\uFEFF')
+        sb.append("اسم القروب,الرابط,القسم,النوع,الحالة,القروب المصدر,الملاحظة,التاريخ\n")
+        for (l in links) {
+            val typeAr = when (l.linkType) {
+                "channel" -> "قناة"
+                "community" -> "مجتمع"
+                else -> "قروب"
+            }
+            val statusAr = when (l.status) {
+                "VALID" -> "شغال"
+                "EXPIRED" -> "منتهي"
+                else -> "بانتظار الفحص"
+            }
+            sb.append(esc(l.name)).append(",")
+                .append(esc(l.url)).append(",")
+                .append(esc(l.category)).append(",")
+                .append(esc(typeAr)).append(",")
+                .append(esc(statusAr)).append(",")
+                .append(esc(l.sourceGroup)).append(",")
+                .append(esc(l.note)).append(",")
+                .append(esc(dateFormatter(l.timestamp))).append("\n")
+        }
+        return sb.toString()
     }
 }

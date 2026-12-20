@@ -12,7 +12,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -66,18 +70,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statsText: TextView
     private lateinit var batchBar: LinearLayout
     private lateinit var alertBtn: TextView
+    private lateinit var btnRecChip: TextView
     private lateinit var btnSavedChip: TextView
     private lateinit var btnProtChip: TextView
     private lateinit var btnSelectAllChip: TextView
 
     private lateinit var statTotalVal: TextView
-    private lateinit var statTodayVal: TextView
+    private lateinit var statValidVal: TextView
+    private lateinit var statExpiredVal: TextView
     private lateinit var statSavedVal: TextView
 
     private var selectedCategory = "الكل"
     private var selectedDateFilter = "الكل"
+    private var selectedStatusFilter = "الكل"
+    private var onlyRecommendedMode = false
     private var onlySavedMode = false
     private var onlyProtectedMode = false
+    private var hideOpenedMode = false
     private var currentLinks = listOf<GroupLink>()
     private val selectedIds = HashSet<Long>()
     private val dateFmt = SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale("ar"))
@@ -87,7 +96,7 @@ class MainActivity : AppCompatActivity() {
         uri ?: return@registerForActivityResult
         try {
             val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return@registerForActivityResult
-            val added = SmartEngine.processChatExportText(db, text)
+            val added = SmartEngine.processChatExportText(db, text, saudiOnly = prefs().getBoolean("saudi_only_filter", true), whitelistEnabled = prefs().getBoolean("whitelist_enabled", false))
             Toast.makeText(this, "✅ تم استخراج $added رابط سعودي", Toast.LENGTH_LONG).show()
             refreshUI()
         } catch (e: Exception) {
@@ -129,6 +138,19 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "✅ تم تصدير ${currentLinks.size} رابط إلى ملف نصي", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             Toast.makeText(this, "❌ فشل تصدير الملف: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val saveCsvLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        uri ?: return@registerForActivityResult
+        try {
+            val csv = SmartEngine.buildCsvContent(currentLinks) { ts -> dateFmt.format(Date(ts)) }
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(csv.toByteArray(Charsets.UTF_8))
+            }
+            Toast.makeText(this, "📊 تم تصدير ${currentLinks.size} رابط إلى ملف Excel/CSV", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "❌ فشل تصدير ملف CSV: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -224,6 +246,12 @@ class MainActivity : AppCompatActivity() {
         applySavedThemeMode()
         super.onCreate(savedInstanceState)
         db = DatabaseHelper.getInstance(this)
+        RasedHelpers.initInterestNotifier(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
         ui = buildPalette()
 
         val outerRoot = LinearLayout(this).apply {
@@ -256,7 +284,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val appSubTv = TextView(this).apply {
-            text = "الإصدار 2.8 • فحص شامل ودقيق"
+            text = "الإصدار 3.0 النهائي • النسخة الاحترافية الكاملة"
             setTextColor(Color.parseColor("#BFDBFE"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
@@ -343,17 +371,22 @@ class MainActivity : AppCompatActivity() {
         val (totalCard, totalTv) = makeStatCard("الإجمالي", ui.primary) {
             onlySavedMode = false
             onlyProtectedMode = false
+            onlyRecommendedMode = false
+            selectedStatusFilter = "الكل"
             selectedDateFilter = "الكل"
             dateSpinner.setSelection(0)
             selectedIds.clear()
             updateQuickChipsStyle()
             refreshUI()
         }
-        val (todayCard, todayTv) = makeStatCard("اليوم", ui.success) {
-            onlySavedMode = false
-            onlyProtectedMode = false
-            selectedDateFilter = "اليوم"
-            dateSpinner.setSelection(2)
+        val (validCard, validTv) = makeStatCard("شغّال ✅", ui.success) {
+            selectedStatusFilter = if (selectedStatusFilter == "VALID") "الكل" else "VALID"
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        val (expiredCard, expiredTv) = makeStatCard("منتهي ❌", ui.danger) {
+            selectedStatusFilter = if (selectedStatusFilter == "EXPIRED") "الكل" else "EXPIRED"
             selectedIds.clear()
             updateQuickChipsStyle()
             refreshUI()
@@ -365,10 +398,12 @@ class MainActivity : AppCompatActivity() {
             refreshUI()
         }
         statTotalVal = totalTv
-        statTodayVal = todayTv
+        statValidVal = validTv
+        statExpiredVal = expiredTv
         statSavedVal = savedTv
         statsRow.addView(totalCard)
-        statsRow.addView(todayCard)
+        statsRow.addView(validCard)
+        statsRow.addView(expiredCard)
         statsRow.addView(savedCard)
 
         // ====== 3. Primary Autopilot CTA Button ======
@@ -495,13 +530,19 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { onClick() }
             }
         }
-        btnSavedChip = makeChip("المفضلة ⭐", 6) {
+        btnRecChip = makeChip("🔥 يهمك", 5) {
+            onlyRecommendedMode = !onlyRecommendedMode
+            selectedIds.clear()
+            updateQuickChipsStyle()
+            refreshUI()
+        }
+        btnSavedChip = makeChip("المفضلة ⭐", 5) {
             onlySavedMode = !onlySavedMode
             selectedIds.clear()
             updateQuickChipsStyle()
             refreshUI()
         }
-        btnProtChip = makeChip("المحمية 🔒", 6) {
+        btnProtChip = makeChip("المحمية 🔒", 5) {
             onlyProtectedMode = !onlyProtectedMode
             selectedIds.clear()
             updateQuickChipsStyle()
@@ -515,6 +556,7 @@ class MainActivity : AppCompatActivity() {
             }
             refreshUI()
         }
+        quickRow.addView(btnRecChip)
         quickRow.addView(btnSavedChip)
         quickRow.addView(btnProtChip)
         quickRow.addView(btnSelectAllChip)
@@ -546,11 +588,18 @@ class MainActivity : AppCompatActivity() {
         }
         batchBar.addView(batchBtn("نسخ", Color.WHITE, ui.primary) {
             val chosen = currentLinks.filter { it.id in selectedIds }
-            val urls = chosen.joinToString("\n") { it.url }
-            copyText(urls)
-            chosen.forEach { db.markCopied(it.id) }
-            Toast.makeText(this, "✅ تم نسخ ${chosen.size} رابط", Toast.LENGTH_SHORT).show()
-            selectedIds.clear(); refreshUI()
+            if (chosen.isEmpty()) return@batchBtn
+            val opts = arrayOf("🔗 روابط صافية فقط (${chosen.size})", "📝 منسّق (الاسم + الرابط)")
+            AlertDialog.Builder(this)
+                .setTitle("طريقة النسخ الجماعي")
+                .setItems(opts) { _, w ->
+                    val content = if (w == 0) chosen.joinToString("\n") { it.url }
+                    else chosen.joinToString("\n\n") { "${it.name}\n${it.url}" }
+                    copyText(content)
+                    chosen.forEach { db.markCopied(it.id) }
+                    Toast.makeText(this, "✅ تم نسخ ${chosen.size} رابط", Toast.LENGTH_SHORT).show()
+                    selectedIds.clear(); refreshUI()
+                }.show()
         })
         batchBar.addView(batchBtn("حفظ ⭐", ui.gold, ui.goldSoft) {
             val chosen = currentLinks.filter { it.id in selectedIds }
@@ -641,7 +690,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateQuickChipsStyle() {
-        btnSavedChip.text = if (onlySavedMode) "⭐ المفضلة (مفعّل)" else "المفضلة ⭐"
+        btnRecChip.text = if (onlyRecommendedMode) "🔥 يهمك ✓" else "🔥 يهمك"
+        btnRecChip.setTextColor(if (onlyRecommendedMode) Color.WHITE else ui.gold)
+        btnRecChip.background = if (onlyRecommendedMode) roundedBg(ui.gold, 12) else roundedBg(ui.chipBg, 12, ui.chipStroke, 1)
+
+        btnSavedChip.text = if (onlySavedMode) "⭐ المفضلة ✓" else "المفضلة ⭐"
         btnSavedChip.setTextColor(if (onlySavedMode) Color.WHITE else ui.textSecondary)
         btnSavedChip.background = if (onlySavedMode) roundedBg(ui.primary, 12) else roundedBg(ui.chipBg, 12, ui.chipStroke, 1)
 
@@ -682,7 +735,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateAutoButtonText(WhatsAppAccessibilityService.isRunning)
-        SmartEngine.retryPendingNames(db)
+        SmartEngine.retryPendingNames(db, prefs().getBoolean("whitelist_enabled", false))
         refreshUI()
     }
 
@@ -718,19 +771,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshUI() {
         val lastRun = prefs().getLong("last_run_id", 0)
-        currentLinks = db.getLinks(selectedCategory, searchInput.text.toString(), onlySavedMode, onlyProtectedMode, selectedDateFilter, lastRun)
+        currentLinks = db.getLinks(
+            category = selectedCategory,
+            query = searchInput.text.toString(),
+            onlySaved = onlySavedMode,
+            onlyProtected = onlyProtectedMode,
+            dateFilter = selectedDateFilter,
+            lastRunId = lastRun,
+            statusFilter = selectedStatusFilter,
+            onlyRecommended = onlyRecommendedMode,
+            hideOpened = hideOpenedMode
+        )
         val visibleIds = currentLinks.map { it.id }.toHashSet()
         selectedIds.retainAll(visibleIds)
 
-        // تحديث لوحة الإحصائيات الحية
-        val allCount = db.getLinks("الكل", "", false, false, "الكل", lastRun).size
-        val todayCount = db.getLinks("الكل", "", false, false, "اليوم", lastRun).size
-        val savedCount = db.getLinks("الكل", "", true, false, "الكل", lastRun).size
-        statTotalVal.text = allCount.toString()
-        statTodayVal.text = todayCount.toString()
-        statSavedVal.text = savedCount.toString()
+        val allLinks = db.getLinks()
+        statTotalVal.text = allLinks.size.toString()
+        statValidVal.text = allLinks.count { it.status == "VALID" }.toString()
+        statExpiredVal.text = allLinks.count { it.status == "EXPIRED" }.toString()
+        statSavedVal.text = allLinks.count { it.isSaved }.toString()
 
-        statsText.text = "المعروض: ${currentLinks.size} رابط  •  القسم: $selectedCategory  •  التاريخ: $selectedDateFilter"
+        val statusTxt = when (selectedStatusFilter) {
+            "VALID" -> " • شغّال ✅"
+            "EXPIRED" -> " • منتهي ❌"
+            else -> ""
+        }
+        statsText.text = "المعروض: ${currentLinks.size} رابط  •  القسم: $selectedCategory  •  التاريخ: $selectedDateFilter$statusTxt"
         batchBar.visibility = if (selectedIds.isNotEmpty()) View.VISIBLE else View.GONE
         val alertsCount = db.getActiveAlerts().size
         alertBtn.text = if (alertsCount > 0) "🔔 $alertsCount" else "🔔"
@@ -747,7 +813,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("مركز التنبيهات والمهام المعلقة 🔔")
             .setMessage(msg)
             .setPositiveButton("إعادة جلب الأسماء المعلقة") { _, _ ->
-                SmartEngine.retryPendingNames(db)
+                SmartEngine.retryPendingNames(db, prefs().getBoolean("whitelist_enabled", false))
                 Toast.makeText(this, "جاري إعادة جلب الأسماء...", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("مسح التنبيهات") { _, _ -> db.clearAlerts() }
@@ -774,12 +840,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showToolsMenu() {
+        val saudiEnabled = prefs().getBoolean("saudi_only_filter", true)
+        val saudiLabel = if (saudiEnabled) "🇸🇦 فلتر الأرقام السعودية (+966): مفعّل ✅" else "🌍 فلتر الأرقام السعودية (+966): متوقف (الكل)"
+        val joinPref = prefs().getInt("join_whatsapp_mode", 0)
+        val joinLabel = when (joinPref) {
+            1 -> "📲 الانضمام للقروبات: واتساب ماسنجر 💬"
+            2 -> "📲 الانضمام للقروبات: واتساب الأعمال 💼"
+            else -> "📲 الانضمام للقروبات: اسألني في كل مرة ❓"
+        }
+        val wlEnabled = prefs().getBoolean("whitelist_enabled", false)
+        val wlLabel = if (wlEnabled) "✅ القائمة البيضاء: مفعّلة (إدارة)" else "📝 القائمة البيضاء: متوقفة (إدارة)"
+        val hideOpenedLabel = if (hideOpenedMode) "👁️ إخفاء الروابط المفتوحة: مفعّل ✅" else "👁️ إخفاء الروابط المفتوحة: متوقف"
         val options = arrayOf(
-            "🎨 مظهر التطبيق (نهاري / ليلي / تلقائي)",
-            "⚡ مستوى سرعة الطيار الآلي",
-            "⏳ مدة حذف القروبات المغلقة (أسبوع / أسبوعين)",
+            "📊 تصدير القائمة الحالية إلى Excel (.csv)",
+            "🏆 أفضل القروبات المصدرية (Top Sources)",
+            "📜 سجل الجولات السابقة (Run History)",
+            hideOpenedLabel,
+            "🔍 فحص صلاحية الروابط الآن (شغّال/منتهي)",
+            "🧹 حذف جميع الروابط المنتهية (❌)",
+            "🔄 إعادة تصنيف كل الروابط (حسب اسم الرابط)",
+            "🧬 حذف القروبات المكررة بالاسم",
+            "🙈 إدارة القروبات المستثناة (Ignore List)",
+            wlLabel,
             "🚫 إدارة القائمة السوداء",
             "➕ إضافة/تعديل قسم وكلمات مفتاحية",
+            "🎨 مظهر التطبيق (نهاري / ليلي / تلقائي)",
+            joinLabel,
+            saudiLabel,
+            "⚡ مستوى سرعة الطيار الآلي",
+            "⏳ مدة حذف القروبات المغلقة (أسبوع / أسبوعين)",
             "🔔 تفعيل رصد الخلفية (الإشعارات)",
             "🤖 تفعيل صلاحية الطيار الآلي (إمكانية الوصول)",
             "📄 حفظ روابط القسم الحالي كملف (.txt)",
@@ -789,27 +878,81 @@ class MainActivity : AppCompatActivity() {
             "♻️ استرجاع نسخة احتياطية (.json)"
         )
         AlertDialog.Builder(this)
-            .setTitle("إدارة راصد القروبات — الحذيفي")
+            .setTitle("إدارة راصد القروبات — الحذيفي v3.0")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showThemeDialog()
-                    1 -> showSpeedDialog()
-                    2 -> showClosedDaysDialog()
-                    3 -> showBlacklistDialog()
-                    4 -> showAddCategoryDialog()
-                    5 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    6 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    7 -> {
-                        if (currentLinks.isEmpty()) {
-                            Toast.makeText(this, "لا توجد روابط للتصدير", Toast.LENGTH_SHORT).show()
-                        } else {
-                            saveCategoryTxtLauncher.launch("rased_${fileDateFmt.format(Date())}.txt")
+                    0 -> {
+                        if (currentLinks.isEmpty()) Toast.makeText(this, "لا توجد روابط للتصدير", Toast.LENGTH_SHORT).show()
+                        else saveCsvLauncher.launch("rased_${fileDateFmt.format(Date())}.csv")
+                    }
+                    1 -> showTopSourcesDialog()
+                    2 -> showRunHistoryDialog()
+                    3 -> {
+                        hideOpenedMode = !hideOpenedMode
+                        refreshUI()
+                    }
+                    4 -> {
+                        Toast.makeText(this, "🔍 بدأ فحص صلاحية الروابط في الخلفية بهدوء...", Toast.LENGTH_SHORT).show()
+                        SmartEngine.validateStaleOrPendingLinks(
+                            db,
+                            whitelistEnabled = prefs().getBoolean("whitelist_enabled", false),
+                            olderThanDays = 7
+                        ) { checked, valid, expired ->
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this,
+                                    "✅ اكتمل الفحص ($checked رابط): شغّال $valid | منتهي $expired",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                refreshUI()
+                            }
                         }
                     }
-                    8 -> shareText(currentLinks.joinToString("\n\n") { "${it.name}\n${it.url}" }, "روابط $selectedCategory")
-                    9 -> importTxtLauncher.launch("text/*")
-                    10 -> saveBackupJsonLauncher.launch("rased_backup_${fileDateFmt.format(Date())}.json")
-                    11 -> restoreBackupLauncher.launch("*/*")
+                    5 -> {
+                        val removed = db.deleteExpiredLinks()
+                        Toast.makeText(this, "🧹 تم حذف $removed رابط منتهي (مع الحفاظ على المحمية)", Toast.LENGTH_LONG).show()
+                        refreshUI()
+                    }
+                    6 -> {
+                        val cats = db.getCategoriesMap()
+                        val updated = db.recategorizeAllLinks { name, type ->
+                            SmartEngine.detectCategoryByLinkName(name, cats, type)
+                        }
+                        Toast.makeText(this, "🔄 تم إعادة تصنيف $updated رابط حسب اسمه الحقيقي", Toast.LENGTH_LONG).show()
+                        refreshUI()
+                    }
+                    7 -> {
+                        val removed = db.deleteDuplicatesByName { SmartEngine.normalizeArabic(it) }
+                        Toast.makeText(this, "🧬 تم حذف $removed قروب مكرر بالاسم", Toast.LENGTH_LONG).show()
+                        refreshUI()
+                    }
+                    8 -> showIgnoredGroupsDialog()
+                    9 -> showWhitelistDialog()
+                    10 -> showBlacklistDialog()
+                    11 -> showAddCategoryDialog()
+                    12 -> showThemeDialog()
+                    13 -> showJoinAppSettingDialog()
+                    14 -> {
+                        val nextState = !saudiEnabled
+                        prefs().edit().putBoolean("saudi_only_filter", nextState).apply()
+                        Toast.makeText(
+                            this,
+                            if (nextState) "🇸🇦 تم تفعيل فلتر الأرقام السعودية (+966)" else "🌍 تم تعطيل الفلتر — سيلتقط جميع الروابط",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    15 -> showSpeedDialog()
+                    16 -> showClosedDaysDialog()
+                    17 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    18 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    19 -> {
+                        if (currentLinks.isEmpty()) Toast.makeText(this, "لا توجد روابط للتصدير", Toast.LENGTH_SHORT).show()
+                        else saveCategoryTxtLauncher.launch("rased_${fileDateFmt.format(Date())}.txt")
+                    }
+                    20 -> shareText(currentLinks.joinToString("\n\n") { "${it.name}\n${it.url}" }, "روابط $selectedCategory")
+                    21 -> importTxtLauncher.launch("text/*")
+                    22 -> saveBackupJsonLauncher.launch("rased_backup_${fileDateFmt.format(Date())}.json")
+                    23 -> restoreBackupLauncher.launch("*/*")
                 }
             }.show()
     }
@@ -849,6 +992,111 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("حذف كلمة") { _, _ ->
                 db.removeBlacklistWord(input.text.toString().trim())
                 Toast.makeText(this, "تم الحذف إن وُجدت", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showTopSourcesDialog() {
+        val sources = db.getTopSources(20)
+        val msg = if (sources.isEmpty()) "لا توجد بيانات مصادر كافية بعد."
+        else sources.mapIndexed { idx, s ->
+            "${idx + 1}. ${s.sourceGroup}\n   الإجمالي: ${s.totalLinks} | شغّال: ${s.validLinks} ✅ | يهمك: ${s.highInterestLinks} 🔥"
+        }.joinToString("\n\n")
+        AlertDialog.Builder(this)
+            .setTitle("🏆 أفضل القروبات المصدرية")
+            .setMessage(msg)
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showRunHistoryDialog() {
+        val runs = db.getRunHistory(20)
+        val msg = if (runs.isEmpty()) "لم تُسجّل أي جولة مكتملة بعد."
+        else runs.joinToString("\n\n") { r ->
+            val durSec = ((r.endedAt - r.startedAt) / 1000L).coerceAtLeast(1L)
+            "📅 ${dateFmt.format(Date(r.startedAt))}\nقروبات: ${r.groupsScanned} | روابط جديدة: ${r.linksFound} | المدة: ${durSec}ث\n${r.summary}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("📜 سجل الجولات السابقة")
+            .setMessage(msg)
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showNoteDialog(link: GroupLink) {
+        val input = EditText(this).apply {
+            hint = "اكتب ملاحظة سريعة (مثلاً: قروب نشط للنشر)..."
+            setText(link.note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("📝 ملاحظة على القروب")
+            .setView(input)
+            .setPositiveButton("حفظ") { _, _ ->
+                db.updateNote(link.id, input.text.toString())
+                Toast.makeText(this, "✅ تم حفظ الملاحظة", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("مسح") { _, _ -> db.updateNote(link.id, "") }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showIgnoredGroupsDialog() {
+        val groups = db.getIgnoredGroups()
+        val input = EditText(this).apply { hint = "اكتب اسم القروب لاستثنائه من الطيار الآلي..." }
+        val msg = if (groups.isEmpty()) "لا توجد قروبات مستثناة حالياً." else groups.joinToString("\n• ", prefix = "• ")
+        AlertDialog.Builder(this)
+            .setTitle("القروبات المستثناة (${groups.size})")
+            .setMessage(msg)
+            .setView(input)
+            .setPositiveButton("إضافة") { _, _ ->
+                if (input.text.isNotBlank()) {
+                    db.addIgnoredGroup(input.text.toString())
+                    Toast.makeText(this, "🙈 تمت إضافة القروب للقائمة المستثناة", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("إزالة") { _, _ ->
+                if (input.text.isNotBlank()) {
+                    db.removeIgnoredGroup(input.text.toString())
+                    Toast.makeText(this, "تمت إزالة القروب إن وُجد", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showWhitelistDialog() {
+        val words = db.getWhitelist()
+        val enabled = prefs().getBoolean("whitelist_enabled", false)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(6))
+        }
+        val toggle = CheckBox(this).apply {
+            text = "تفعيل القائمة البيضاء (حصر الالتقاط في هذه الكلمات فقط)"
+            isChecked = enabled
+            setOnCheckedChangeListener { _, checked ->
+                prefs().edit().putBoolean("whitelist_enabled", checked).apply()
+            }
+        }
+        val input = EditText(this).apply { hint = "أضف كلمة مستهدفة (مثل: فساتين، تسويق)..." }
+        layout.addView(toggle)
+        layout.addView(input)
+        AlertDialog.Builder(this)
+            .setTitle("القائمة البيضاء (${words.size} كلمة)")
+            .setMessage(if (words.isEmpty()) "لا توجد كلمات بعد." else words.joinToString(" ، "))
+            .setView(layout)
+            .setPositiveButton("إضافة كلمة") { _, _ ->
+                if (input.text.isNotBlank()) {
+                    db.addWhitelistWord(input.text.toString())
+                    Toast.makeText(this, "✅ تمت الإضافة للقائمة البيضاء", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("حذف كلمة") { _, _ ->
+                if (input.text.isNotBlank()) {
+                    db.removeWhitelistWord(input.text.toString().trim())
+                    Toast.makeText(this, "تم الحذف إن وُجدت", Toast.LENGTH_SHORT).show()
+                }
             }
             .setNegativeButton("إغلاق", null)
             .show()
@@ -907,6 +1155,68 @@ class MainActivity : AppCompatActivity() {
         }, subject))
     }
 
+    private fun showJoinAppSettingDialog() {
+        val opts = arrayOf(
+            "❓ اسألني في كل مرة أضغط «فتح» (موصى به)",
+            "💬 واتساب ماسنجر دائماً",
+            "💼 واتساب الأعمال دائماً"
+        )
+        val cur = prefs().getInt("join_whatsapp_mode", 0).coerceIn(0, 2)
+        AlertDialog.Builder(this)
+            .setTitle("تطبيق الانضمام للقروبات")
+            .setSingleChoiceItems(opts, cur) { d, w ->
+                prefs().edit().putInt("join_whatsapp_mode", w).apply()
+                val label = when (w) {
+                    1 -> "💬 تم ضبط الانضمام عبر واتساب ماسنجر دائماً"
+                    2 -> "💼 تم ضبط الانضمام عبر واتساب الأعمال دائماً"
+                    else -> "❓ سيسألك التطبيق في كل مرة عن الواتساب المطلوب"
+                }
+                Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+                d.dismiss()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun openGroupLink(url: String) {
+        when (prefs().getInt("join_whatsapp_mode", 0)) {
+            1 -> launchUrlInPackage(url, WhatsAppAccessibilityService.PKG_MESSENGER, "واتساب ماسنجر")
+            2 -> launchUrlInPackage(url, WhatsAppAccessibilityService.PKG_BUSINESS, "واتساب الأعمال")
+            else -> {
+                val choices = arrayOf(
+                    "💬 الانضمام عبر واتساب ماسنجر",
+                    "💼 الانضمام عبر واتساب الأعمال",
+                    "🌐 فتح عبر المتصفح / اختيار النظام"
+                )
+                AlertDialog.Builder(this)
+                    .setTitle("اختر تطبيق واتساب للانضمام")
+                    .setItems(choices) { _, which ->
+                        when (which) {
+                            0 -> launchUrlInPackage(url, WhatsAppAccessibilityService.PKG_MESSENGER, "واتساب ماسنجر")
+                            1 -> launchUrlInPackage(url, WhatsAppAccessibilityService.PKG_BUSINESS, "واتساب الأعمال")
+                            else -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun launchUrlInPackage(url: String, pkg: String, label: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage(pkg)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "⚠️ $label غير مثبت أو لا يدعم فتح الرابط، سيتم الفتح بالاختيار الافتراضي", Toast.LENGTH_SHORT).show()
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun copyText(text: String) {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Group Links", text))
@@ -948,9 +1258,16 @@ class MainActivity : AppCompatActivity() {
                     updateQuickChipsStyle()
                 }
             }
+            val statusIcon = when (item.status) {
+                "VALID" -> "✅"
+                "EXPIRED" -> "❌"
+                else -> "⏳"
+            }
             val badges = buildString {
+                append(" $statusIcon")
+                if (item.interestScore >= 2) append(" 🔥")
+                if (item.isOpened) append(" 👁️")
                 if (isNew) append(" 🆕")
-                if (item.isCopied) append(" ✅")
                 if (item.isProtected) append(" 🔒")
             }
             val titleTv = TextView(this@MainActivity).apply {
@@ -969,8 +1286,13 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(4), dp(4), dp(4), dp(4))
             }
+            val typeLabel = when (item.linkType) {
+                "channel" -> "قناة"
+                "community" -> "مجتمع"
+                else -> "قروب"
+            }
             val catBadge = TextView(this@MainActivity).apply {
-                text = item.category
+                text = "${item.category} • $typeLabel"
                 setTextColor(ui.primary)
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
@@ -986,11 +1308,13 @@ class MainActivity : AppCompatActivity() {
             metaRow.addView(dateTv)
 
             // URL Preview
+            val sourceLine = if (item.sourceGroup.isNotBlank()) "\nالمصدر: ${item.sourceGroup}" else ""
+            val noteLine = if (item.note.isNotBlank()) "\n📝 ${item.note}" else ""
             val urlTv = TextView(this@MainActivity).apply {
-                text = item.url
+                text = "${item.url}$sourceLine$noteLine"
                 setTextColor(ui.accent)
                 textSize = 11.5f
-                maxLines = 1
+                maxLines = 3
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(dp(4), dp(2), dp(4), dp(10))
             }
@@ -1016,7 +1340,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             actions.addView(pillBtn("فتح", Color.WHITE, ui.primary) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.url)))
+                db.markOpened(item.id)
+                openGroupLink(item.url)
             })
             actions.addView(pillBtn("نسخ", ui.primary, ui.primarySoft) {
                 copyText(item.url)
@@ -1027,12 +1352,19 @@ class MainActivity : AppCompatActivity() {
                 if (item.isSaved) "⭐" else "مفضلة",
                 if (item.isSaved) ui.gold else ui.textSecondary,
                 if (item.isSaved) ui.goldSoft else ui.bg
-            ) { db.toggleSaved(item.id, item.isSaved) })
+            ) {
+                val nowSaved = !item.isSaved
+                db.toggleSaved(item.id, item.isSaved)
+                SmartEngine.onFavoriteToggled(db, item.name, nowSaved)
+            })
             actions.addView(pillBtn(
                 if (item.isProtected) "🔒" else "حماية",
                 if (item.isProtected) ui.success else ui.textSecondary,
                 if (item.isProtected) ui.successSoft else ui.bg
             ) { db.toggleProtected(item.id, item.isProtected) })
+            actions.addView(pillBtn("📝", ui.textSecondary, ui.bg) {
+                showNoteDialog(item)
+            })
             actions.addView(pillBtn("نقل", ui.textSecondary, ui.bg) {
                 showMoveCategoryDialog(item)
             })

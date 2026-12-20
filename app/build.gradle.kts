@@ -11,12 +11,27 @@ android {
         applicationId = "com.alhudhaifi.rased"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "2.8"
+        versionCode = 14
+        versionName = "3.0"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("rased-debug.jks")
+            storePassword = "rasedalhudhaifi2026"
+            keyAlias = "rased"
+            keyPassword = "rasedalhudhaifi2026"
+        }
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

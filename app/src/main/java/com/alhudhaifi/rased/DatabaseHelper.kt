@@ -19,7 +19,31 @@ data class GroupLink(
     val isProtected: Boolean = false,
     val needsNameRetry: Boolean = false,
     val runId: Long = 0,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val inviteCode: String = "",
+    val linkType: String = "group",
+    val status: String = "PENDING",
+    val sourceGroup: String = "",
+    val interestScore: Int = 0,
+    val lastValidated: Long = 0,
+    val isOpened: Boolean = false,
+    val note: String = ""
+)
+
+data class RunHistoryRecord(
+    val id: Long = 0,
+    val startedAt: Long,
+    val endedAt: Long,
+    val groupsScanned: Int,
+    val linksFound: Int,
+    val summary: String
+)
+
+data class SourceStat(
+    val sourceGroup: String,
+    val totalLinks: Int,
+    val validLinks: Int,
+    val highInterestLinks: Int
 )
 
 data class GroupCheckpoint(
@@ -28,7 +52,8 @@ data class GroupCheckpoint(
     val lastFingerprint: String = "",
     val isCompleted: Boolean = false,
     val closedSince: Long = 0,
-    val isPrivateChat: Boolean = false
+    val isPrivateChat: Boolean = false,
+    val lastListTime: String = ""
 )
 
 data class AppAlert(
@@ -40,7 +65,7 @@ data class AppAlert(
 )
 
 class DatabaseHelper private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "rased_alhudhaifi_v2.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, "rased_alhudhaifi_v2.db", null, 4) {
 
     companion object {
         @Volatile
@@ -67,11 +92,22 @@ class DatabaseHelper private constructor(context: Context) :
                 is_protected INTEGER DEFAULT 0,
                 needs_name_retry INTEGER DEFAULT 0,
                 run_id INTEGER DEFAULT 0,
-                timestamp INTEGER NOT NULL
+                timestamp INTEGER NOT NULL,
+                invite_code TEXT DEFAULT '',
+                link_type TEXT DEFAULT 'group',
+                status TEXT DEFAULT 'PENDING',
+                source_group TEXT DEFAULT '',
+                interest_score INTEGER DEFAULT 0,
+                last_validated INTEGER DEFAULT 0,
+                is_opened INTEGER DEFAULT 0,
+                note TEXT DEFAULT ''
             )
         """)
         db.execSQL("CREATE TABLE categories (name TEXT PRIMARY KEY, keywords TEXT NOT NULL)")
         db.execSQL("CREATE TABLE blacklist (word TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE whitelist (word TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE ignored_groups (group_name TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE interest_weights (word TEXT PRIMARY KEY, weight INTEGER NOT NULL)")
         db.execSQL("""
             CREATE TABLE checkpoints (
                 group_name TEXT PRIMARY KEY,
@@ -79,7 +115,8 @@ class DatabaseHelper private constructor(context: Context) :
                 last_fingerprint TEXT DEFAULT '',
                 is_completed INTEGER DEFAULT 0,
                 closed_since INTEGER DEFAULT 0,
-                is_private_chat INTEGER DEFAULT 0
+                is_private_chat INTEGER DEFAULT 0,
+                last_list_time TEXT DEFAULT ''
             )
         """)
         db.execSQL("""
@@ -89,6 +126,16 @@ class DatabaseHelper private constructor(context: Context) :
                 details TEXT NOT NULL,
                 is_resolved INTEGER DEFAULT 0,
                 timestamp INTEGER NOT NULL
+            )
+        """)
+        db.execSQL("""
+            CREATE TABLE run_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                groups_scanned INTEGER DEFAULT 0,
+                links_found INTEGER DEFAULT 0,
+                summary TEXT DEFAULT ''
             )
         """)
         insertDefaults(db)
@@ -127,10 +174,54 @@ class DatabaseHelper private constructor(context: Context) :
         }
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            try { db.execSQL("ALTER TABLE checkpoints ADD COLUMN last_list_time TEXT DEFAULT ''") } catch (_: Exception) {}
+        }
+        if (oldVersion < 3) {
+            val alters = listOf(
+                "ALTER TABLE links ADD COLUMN invite_code TEXT DEFAULT ''",
+                "ALTER TABLE links ADD COLUMN link_type TEXT DEFAULT 'group'",
+                "ALTER TABLE links ADD COLUMN status TEXT DEFAULT 'PENDING'",
+                "ALTER TABLE links ADD COLUMN source_group TEXT DEFAULT ''",
+                "ALTER TABLE links ADD COLUMN interest_score INTEGER DEFAULT 0",
+                "ALTER TABLE links ADD COLUMN last_validated INTEGER DEFAULT 0"
+            )
+            for (sql in alters) {
+                try { db.execSQL(sql) } catch (_: Exception) {}
+            }
+            try { db.execSQL("CREATE TABLE IF NOT EXISTS whitelist (word TEXT PRIMARY KEY)") } catch (_: Exception) {}
+            try { db.execSQL("CREATE TABLE IF NOT EXISTS ignored_groups (group_name TEXT PRIMARY KEY)") } catch (_: Exception) {}
+            try { db.execSQL("CREATE TABLE IF NOT EXISTS interest_weights (word TEXT PRIMARY KEY, weight INTEGER NOT NULL)") } catch (_: Exception) {}
+        }
+        if (oldVersion < 4) {
+            try { db.execSQL("ALTER TABLE links ADD COLUMN is_opened INTEGER DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE links ADD COLUMN note TEXT DEFAULT ''") } catch (_: Exception) {}
+            try {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS run_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        started_at INTEGER NOT NULL,
+                        ended_at INTEGER NOT NULL,
+                        groups_scanned INTEGER DEFAULT 0,
+                        links_found INTEGER DEFAULT 0,
+                        summary TEXT DEFAULT ''
+                    )
+                """)
+            } catch (_: Exception) {}
+        }
+    }
 
     @Synchronized
     fun insertLink(link: GroupLink): Boolean {
+        // منع التكرار على مستوى كود الدعوة الفريد بغض النظر عن صيغة الرابط
+        if (link.inviteCode.isNotBlank()) {
+            readableDatabase.query(
+                "links", arrayOf("id"), "invite_code = ?", arrayOf(link.inviteCode), null, null, null
+            ).use {
+                if (it.moveToFirst()) return false
+            }
+        }
         val cv = ContentValues().apply {
             put("url", link.url)
             put("name", link.name)
@@ -141,21 +232,39 @@ class DatabaseHelper private constructor(context: Context) :
             put("needs_name_retry", if (link.needsNameRetry) 1 else 0)
             put("run_id", link.runId)
             put("timestamp", link.timestamp)
+            put("invite_code", link.inviteCode)
+            put("link_type", link.linkType)
+            put("status", link.status)
+            put("source_group", link.sourceGroup)
+            put("interest_score", link.interestScore)
+            put("last_validated", link.lastValidated)
+            put("is_opened", if (link.isOpened) 1 else 0)
+            put("note", link.note)
         }
         val res = writableDatabase.insertWithOnConflict("links", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-        if (res != -1L) {
-            onDataChanged?.invoke()
-            return true
-        }
-        return false
+        if (res != -1L) onDataChanged?.invoke()
+        return res != -1L
     }
 
     @Synchronized
-    fun updateLinkNameAndCategory(url: String, newName: String, newCategory: String, needsRetry: Boolean = false) {
+    fun updateLinkValidation(
+        url: String,
+        newName: String,
+        newCategory: String,
+        linkType: String,
+        status: String,
+        needsRetry: Boolean,
+        interestScore: Int,
+        validatedAt: Long
+    ) {
         val cv = ContentValues().apply {
             put("name", newName)
             put("category", newCategory)
+            put("link_type", linkType)
+            put("status", status)
             put("needs_name_retry", if (needsRetry) 1 else 0)
+            put("interest_score", interestScore)
+            put("last_validated", validatedAt)
         }
         writableDatabase.update("links", cv, "url = ?", arrayOf(url))
         onDataChanged?.invoke()
@@ -164,8 +273,160 @@ class DatabaseHelper private constructor(context: Context) :
     @Synchronized
     fun getPendingNameLinks(): List<GroupLink> {
         val list = mutableListOf<GroupLink>()
-        readableDatabase.query("links", null, "needs_name_retry = 1", null, null, null, null).use {
-            while (it.moveToNext()) list.add(cursorToLink(it))
+        readableDatabase.query(
+            "links", null, "needs_name_retry = 1 OR status = 'PENDING'", null, null, null,
+            "interest_score DESC, timestamp DESC"
+        ).use { c ->
+            while (c.moveToNext()) list.add(cursorToLink(c))
+        }
+        return list
+    }
+
+    @Synchronized
+    fun getLinksNeedingValidation(olderThanMillis: Long): List<GroupLink> {
+        val list = mutableListOf<GroupLink>()
+        readableDatabase.query(
+            "links", null,
+            "status = 'PENDING' OR needs_name_retry = 1 OR last_validated < ?",
+            arrayOf(olderThanMillis.toString()),
+            null, null,
+            "interest_score DESC, timestamp DESC"
+        ).use { c ->
+            while (c.moveToNext()) list.add(cursorToLink(c))
+        }
+        return list
+    }
+
+    @Synchronized
+    fun deleteExpiredLinks(): Int {
+        val count = writableDatabase.delete("links", "status = 'EXPIRED' AND is_protected = 0", null)
+        if (count > 0) onDataChanged?.invoke()
+        return count
+    }
+
+    @Synchronized
+    fun deleteDuplicatesByName(normalizer: (String) -> String): Int {
+        val all = getLinks()
+        val seen = HashMap<String, GroupLink>()
+        val toDelete = mutableListOf<Long>()
+        for (item in all) {
+            val norm = normalizer(item.name)
+            if (norm.length < 3 || norm.contains("جاري جلب") || norm.contains("بانتظار الانترنت") || norm.contains("قروب بدون اسم")) {
+                continue
+            }
+            val existing = seen[norm]
+            if (existing == null) {
+                seen[norm] = item
+            } else {
+                // نُبقي على المحمي أو الشغّال الأحدث ونحذف المكرر غير المحمي
+                val keepNew = (!existing.isProtected && item.isProtected) ||
+                    (existing.status != "VALID" && item.status == "VALID" && !existing.isProtected)
+                if (keepNew) {
+                    if (!existing.isProtected) toDelete.add(existing.id)
+                    seen[norm] = item
+                } else {
+                    if (!item.isProtected) toDelete.add(item.id)
+                }
+            }
+        }
+        var deleted = 0
+        for (id in toDelete) {
+            deleted += writableDatabase.delete("links", "id = ? AND is_protected = 0", arrayOf(id.toString()))
+        }
+        if (deleted > 0) onDataChanged?.invoke()
+        return deleted
+    }
+
+    @Synchronized
+    fun recategorizeAllLinks(categorizer: (String, String) -> String): Int {
+        val all = getLinks()
+        var updated = 0
+        for (item in all) {
+            if (item.name.contains("جاري جلب") || item.name.contains("بانتظار الإنترنت")) continue
+            val newCat = categorizer(item.name, item.linkType)
+            if (newCat != item.category) {
+                writableDatabase.update("links", ContentValues().apply { put("category", newCat) }, "id = ?", arrayOf(item.id.toString()))
+                updated++
+            }
+        }
+        if (updated > 0) onDataChanged?.invoke()
+        return updated
+    }
+
+    @Synchronized
+    fun recalculateAllInterestScores(scorer: (String) -> Int) {
+        val all = getLinks()
+        for (item in all) {
+            val score = scorer(item.name)
+            if (score != item.interestScore) {
+                writableDatabase.update("links", ContentValues().apply { put("interest_score", score) }, "id = ?", arrayOf(item.id.toString()))
+            }
+        }
+        onDataChanged?.invoke()
+    }
+
+    @Synchronized
+    fun markOpened(id: Long) {
+        writableDatabase.update("links", ContentValues().apply { put("is_opened", 1) }, "id = ?", arrayOf(id.toString()))
+        onDataChanged?.invoke()
+    }
+
+    @Synchronized
+    fun updateNote(id: Long, note: String) {
+        writableDatabase.update("links", ContentValues().apply { put("note", note.trim()) }, "id = ?", arrayOf(id.toString()))
+        onDataChanged?.invoke()
+    }
+
+    @Synchronized
+    fun getTopSources(limit: Int = 20): List<SourceStat> {
+        val list = mutableListOf<SourceStat>()
+        val sql = """
+            SELECT source_group,
+                   COUNT(*) AS total_cnt,
+                   SUM(CASE WHEN status = 'VALID' THEN 1 ELSE 0 END) AS valid_cnt,
+                   SUM(CASE WHEN interest_score >= 2 THEN 1 ELSE 0 END) AS hot_cnt
+            FROM links
+            WHERE source_group IS NOT NULL AND TRIM(source_group) != ''
+            GROUP BY source_group
+            ORDER BY hot_cnt DESC, valid_cnt DESC, total_cnt DESC
+            LIMIT ?
+        """.trimIndent()
+        readableDatabase.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+            while (c.moveToNext()) {
+                list.add(SourceStat(c.getString(0), c.getInt(1), c.getInt(2), c.getInt(3)))
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun saveRunHistory(startedAt: Long, endedAt: Long, groupsScanned: Int, linksFound: Int, summary: String) {
+        writableDatabase.insert("run_history", null, ContentValues().apply {
+            put("started_at", startedAt)
+            put("ended_at", endedAt)
+            put("groups_scanned", groupsScanned)
+            put("links_found", linksFound)
+            put("summary", summary)
+        })
+        onDataChanged?.invoke()
+    }
+
+    @Synchronized
+    fun getRunHistory(limit: Int = 25): List<RunHistoryRecord> {
+        val list = mutableListOf<RunHistoryRecord>()
+        readableDatabase.query("run_history", null, null, null, null, null, "started_at DESC", limit.toString()).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    RunHistoryRecord(
+                        id = c.getLong(0),
+                        startedAt = c.getLong(1),
+                        endedAt = c.getLong(2),
+                        groupsScanned = c.getInt(3),
+                        linksFound = c.getInt(4),
+                        summary = c.getString(5) ?: ""
+                    )
+                )
+            }
         }
         return list
     }
@@ -201,10 +462,14 @@ class DatabaseHelper private constructor(context: Context) :
 
     @Synchronized
     fun deleteLink(id: Long, ignoreProtection: Boolean = false): Boolean {
-        val where = if (ignoreProtection) "id = ?" else "id = ? AND is_protected = 0"
-        val deleted = writableDatabase.delete("links", where, arrayOf(id.toString()))
-        if (deleted > 0) onDataChanged?.invoke()
-        return deleted > 0
+        if (!ignoreProtection) {
+            readableDatabase.query("links", arrayOf("is_protected"), "id = ?", arrayOf(id.toString()), null, null, null).use {
+                if (it.moveToFirst() && it.getInt(0) == 1) return false
+            }
+        }
+        writableDatabase.delete("links", "id = ?", arrayOf(id.toString()))
+        onDataChanged?.invoke()
+        return true
     }
 
     @Synchronized
@@ -225,83 +490,90 @@ class DatabaseHelper private constructor(context: Context) :
 
     @Synchronized
     fun getLinks(
-        category: String? = null,
-        searchQuery: String? = null,
+        category: String = "الكل",
+        query: String = "",
         onlySaved: Boolean = false,
         onlyProtected: Boolean = false,
         dateFilter: String = "الكل",
-        lastRunId: Long = 0
+        lastRunId: Long = 0,
+        statusFilter: String = "الكل",
+        onlyRecommended: Boolean = false,
+        hideOpened: Boolean = false
     ): List<GroupLink> {
+        val list = mutableListOf<GroupLink>()
         val where = mutableListOf<String>()
         val args = mutableListOf<String>()
 
-        if (!category.isNullOrEmpty() && category != "الكل") {
+        if (category != "الكل") {
             where.add("category = ?")
             args.add(category)
         }
+        if (query.isNotBlank()) {
+            where.add("(name LIKE ? OR url LIKE ? OR source_group LIKE ? OR note LIKE ?)")
+            args.add("%$query%")
+            args.add("%$query%")
+            args.add("%$query%")
+            args.add("%$query%")
+        }
         if (onlySaved) where.add("is_saved = 1")
         if (onlyProtected) where.add("is_protected = 1")
-        if (!searchQuery.isNullOrBlank()) {
-            where.add("(name LIKE ? OR url LIKE ? OR category LIKE ?)")
-            val q = "%${searchQuery.trim()}%"
-            args.add(q); args.add(q); args.add(q)
+        if (statusFilter != "الكل") {
+            where.add("status = ?")
+            args.add(statusFilter)
+        }
+        if (onlyRecommended) {
+            where.add("interest_score >= 2")
+        }
+        if (hideOpened) {
+            where.add("is_opened = 0")
         }
 
         val todayStart = startOfDayMillis(0)
         val yesterdayStart = startOfDayMillis(1)
         val weekStart = startOfDayMillis(7)
-
         when (dateFilter) {
-            "آخر جولة" -> if (lastRunId > 0) {
-                where.add("run_id = ?")
-                args.add(lastRunId.toString())
-            } else {
-                where.add("1 = 0")
-            }
-            "اليوم" -> {
-                where.add("timestamp >= ?")
-                args.add(todayStart.toString())
-            }
-            "أمس" -> {
-                where.add("timestamp >= ? AND timestamp < ?")
-                args.add(yesterdayStart.toString())
-                args.add(todayStart.toString())
-            }
-            "آخر 7 أيام" -> {
-                where.add("timestamp >= ?")
-                args.add(weekStart.toString())
-            }
+            "آخر جولة" -> if (lastRunId > 0) { where.add("run_id = ?"); args.add(lastRunId.toString()) }
+            "اليوم" -> { where.add("timestamp >= ?"); args.add(todayStart.toString()) }
+            "أمس" -> { where.add("timestamp >= ? AND timestamp < ?"); args.add(yesterdayStart.toString()); args.add(todayStart.toString()) }
+            "آخر 7 أيام" -> { where.add("timestamp >= ?"); args.add(weekStart.toString()) }
         }
 
-        val list = mutableListOf<GroupLink>()
-        val whereStr = if (where.isEmpty()) null else where.joinToString(" AND ")
-        readableDatabase.query("links", null, whereStr, args.toTypedArray(), null, null, "timestamp DESC").use {
-            while (it.moveToNext()) list.add(cursorToLink(it))
+        val orderBy = if (onlyRecommended) "interest_score DESC, timestamp DESC" else "timestamp DESC"
+        val sel = if (where.isEmpty()) null else where.joinToString(" AND ")
+        readableDatabase.query("links", null, sel, args.toTypedArray(), null, null, orderBy).use { c ->
+            while (c.moveToNext()) list.add(cursorToLink(c))
         }
         return list
     }
 
     private fun cursorToLink(c: Cursor) = GroupLink(
-        id = c.getLong(c.getColumnIndexOrThrow("id")),
-        url = c.getString(c.getColumnIndexOrThrow("url")),
-        name = c.getString(c.getColumnIndexOrThrow("name")),
-        category = c.getString(c.getColumnIndexOrThrow("category")),
-        isCopied = c.getInt(c.getColumnIndexOrThrow("is_copied")) == 1,
-        isSaved = c.getInt(c.getColumnIndexOrThrow("is_saved")) == 1,
-        isProtected = c.getInt(c.getColumnIndexOrThrow("is_protected")) == 1,
-        needsNameRetry = c.getInt(c.getColumnIndexOrThrow("needs_name_retry")) == 1,
-        runId = c.getLong(c.getColumnIndexOrThrow("run_id")),
-        timestamp = c.getLong(c.getColumnIndexOrThrow("timestamp"))
+        id = c.getLong(0),
+        url = c.getString(1),
+        name = c.getString(2),
+        category = c.getString(3),
+        isCopied = c.getInt(4) == 1,
+        isSaved = c.getInt(5) == 1,
+        isProtected = c.getInt(6) == 1,
+        needsNameRetry = c.getInt(7) == 1,
+        runId = c.getLong(8),
+        timestamp = c.getLong(9),
+        inviteCode = if (c.columnCount > 10 && !c.isNull(10)) c.getString(10) else "",
+        linkType = if (c.columnCount > 11 && !c.isNull(11)) c.getString(11) else "group",
+        status = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else "PENDING",
+        sourceGroup = if (c.columnCount > 13 && !c.isNull(13)) c.getString(13) else "",
+        interestScore = if (c.columnCount > 14 && !c.isNull(14)) c.getInt(14) else 0,
+        lastValidated = if (c.columnCount > 15 && !c.isNull(15)) c.getLong(15) else 0L,
+        isOpened = if (c.columnCount > 16 && !c.isNull(16)) c.getInt(16) == 1 else false,
+        note = if (c.columnCount > 17 && !c.isNull(17)) c.getString(17) else ""
     )
 
     @Synchronized
     fun getCategoriesMap(): LinkedHashMap<String, List<String>> {
         val map = LinkedHashMap<String, List<String>>()
-        readableDatabase.query("categories", null, null, null, null, null, null).use {
-            while (it.moveToNext()) {
-                val n = it.getString(0)
-                val kw = it.getString(1).split(",").map { s -> s.trim() }.filter { s -> s.isNotEmpty() }
-                map[n] = kw
+        readableDatabase.query("categories", null, null, null, null, null, null).use { c ->
+            while (c.moveToNext()) {
+                val kw = c.getString(1).split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                map[c.getString(0)] = kw
             }
         }
         return map
@@ -319,8 +591,8 @@ class DatabaseHelper private constructor(context: Context) :
     @Synchronized
     fun getBlacklist(): List<String> {
         val list = mutableListOf<String>()
-        readableDatabase.query("blacklist", null, null, null, null, null, "word ASC").use {
-            while (it.moveToNext()) list.add(it.getString(0))
+        readableDatabase.query("blacklist", null, null, null, null, null, "word ASC").use { c ->
+            while (c.moveToNext()) list.add(c.getString(0))
         }
         return list
     }
@@ -328,14 +600,94 @@ class DatabaseHelper private constructor(context: Context) :
     @Synchronized
     fun addBlacklistWord(word: String) {
         if (word.isBlank()) return
-        writableDatabase.insertWithOnConflict("blacklist", null, ContentValues().apply {
-            put("word", word.trim())
-        }, SQLiteDatabase.CONFLICT_IGNORE)
+        writableDatabase.insertWithOnConflict("blacklist", null, ContentValues().apply { put("word", word.trim()) }, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     @Synchronized
     fun removeBlacklistWord(word: String) {
         writableDatabase.delete("blacklist", "word = ?", arrayOf(word))
+    }
+
+    // --- القائمة البيضاء ---
+    @Synchronized
+    fun getWhitelist(): List<String> {
+        val list = mutableListOf<String>()
+        readableDatabase.query("whitelist", null, null, null, null, null, "word ASC").use { c ->
+            while (c.moveToNext()) list.add(c.getString(0))
+        }
+        return list
+    }
+
+    @Synchronized
+    fun addWhitelistWord(word: String) {
+        if (word.isBlank()) return
+        writableDatabase.insertWithOnConflict("whitelist", null, ContentValues().apply { put("word", word.trim()) }, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    @Synchronized
+    fun removeWhitelistWord(word: String) {
+        writableDatabase.delete("whitelist", "word = ?", arrayOf(word))
+    }
+
+    // --- القروبات المستثناة (Ignore List) ---
+    @Synchronized
+    fun getIgnoredGroups(): List<String> {
+        val list = mutableListOf<String>()
+        readableDatabase.query("ignored_groups", null, null, null, null, null, "group_name ASC").use { c ->
+            while (c.moveToNext()) list.add(c.getString(0))
+        }
+        return list
+    }
+
+    @Synchronized
+    fun addIgnoredGroup(groupName: String) {
+        if (groupName.isBlank()) return
+        writableDatabase.insertWithOnConflict("ignored_groups", null, ContentValues().apply { put("group_name", groupName.trim()) }, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    @Synchronized
+    fun removeIgnoredGroup(groupName: String) {
+        writableDatabase.delete("ignored_groups", "group_name = ?", arrayOf(groupName.trim()))
+    }
+
+    @Synchronized
+    fun isGroupIgnored(groupName: String): Boolean {
+        val target = SmartEngine.normalizeArabic(groupName)
+        if (target.isEmpty()) return false
+        return getIgnoredGroups().any {
+            val ign = SmartEngine.normalizeArabic(it)
+            ign.isNotEmpty() && (target == ign || target.contains(ign))
+        }
+    }
+
+    // --- أوزان الاهتمامات (من المفضلة ⭐) ---
+    @Synchronized
+    fun adjustInterestWeights(words: List<String>, delta: Int) {
+        for (w in words) {
+            if (w.length < 3) continue
+            var cur = 0
+            readableDatabase.query("interest_weights", arrayOf("weight"), "word = ?", arrayOf(w), null, null, null).use {
+                if (it.moveToFirst()) cur = it.getInt(0)
+            }
+            val next = cur + delta
+            if (next <= 0) {
+                writableDatabase.delete("interest_weights", "word = ?", arrayOf(w))
+            } else {
+                writableDatabase.insertWithOnConflict("interest_weights", null, ContentValues().apply {
+                    put("word", w)
+                    put("weight", next)
+                }, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
+    }
+
+    @Synchronized
+    fun getInterestWeights(): Map<String, Int> {
+        val map = HashMap<String, Int>()
+        readableDatabase.query("interest_weights", null, null, null, null, null, null).use { c ->
+            while (c.moveToNext()) map[c.getString(0)] = c.getInt(1)
+        }
+        return map
     }
 
     @Synchronized
@@ -348,7 +700,8 @@ class DatabaseHelper private constructor(context: Context) :
                     lastFingerprint = it.getString(2),
                     isCompleted = it.getInt(3) == 1,
                     closedSince = it.getLong(4),
-                    isPrivateChat = it.getInt(5) == 1
+                    isPrivateChat = it.getInt(5) == 1,
+                    lastListTime = if (it.columnCount > 6 && !it.isNull(6)) it.getString(6) else ""
                 )
             }
         }
@@ -364,6 +717,7 @@ class DatabaseHelper private constructor(context: Context) :
             put("is_completed", if (cp.isCompleted) 1 else 0)
             put("closed_since", cp.closedSince)
             put("is_private_chat", if (cp.isPrivateChat) 1 else 0)
+            put("last_list_time", cp.lastListTime)
         }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
@@ -372,15 +726,10 @@ class DatabaseHelper private constructor(context: Context) :
         val now = System.currentTimeMillis()
         var existingId: Long = -1
         readableDatabase.query(
-            "alerts",
-            arrayOf("id"),
-            "is_resolved = 0 AND title = ?",
-            arrayOf(title),
-            null, null, null
+            "alerts", arrayOf("id"), "is_resolved = 0 AND title = ?", arrayOf(title), null, null, null
         ).use {
             if (it.moveToFirst()) existingId = it.getLong(0)
         }
-
         if (existingId != -1L) {
             writableDatabase.update("alerts", ContentValues().apply {
                 put("details", details)
@@ -426,32 +775,51 @@ class DatabaseHelper private constructor(context: Context) :
                 put("isSaved", l.isSaved)
                 put("isProtected", l.isProtected)
                 put("timestamp", l.timestamp)
+                put("inviteCode", l.inviteCode)
+                put("linkType", l.linkType)
+                put("status", l.status)
+                put("sourceGroup", l.sourceGroup)
+                put("interestScore", l.interestScore)
+                put("isOpened", l.isOpened)
+                put("note", l.note)
             })
         }
-        return arr.toString(2)
+        return JSONObject().apply {
+            put("app", "راصد القروبات - الحذيفي")
+            put("version", "3.0")
+            put("links", arr)
+        }.toString(2)
     }
 
     @Synchronized
     fun importBackupJson(json: String): Int {
-        var added = 0
-        val arr = JSONArray(json)
+        val root = JSONObject(json)
+        val arr = root.getJSONArray("links")
+        var count = 0
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val url = o.optString("url", "").trim()
-            if (url.isEmpty()) continue
-            val ok = insertLink(
+            val url = o.getString("url")
+            val code = o.optString("inviteCode", SmartEngine.extractInviteCode(url))
+            val inserted = insertLink(
                 GroupLink(
                     url = url,
-                    name = o.optString("name", "قروب واتساب"),
-                    category = o.optString("category", "أخرى"),
+                    name = o.getString("name"),
+                    category = o.getString("category"),
                     isCopied = o.optBoolean("isCopied", false),
                     isSaved = o.optBoolean("isSaved", false),
                     isProtected = o.optBoolean("isProtected", false),
-                    timestamp = o.optLong("timestamp", System.currentTimeMillis())
+                    timestamp = o.optLong("timestamp", System.currentTimeMillis()),
+                    inviteCode = code,
+                    linkType = o.optString("linkType", if (url.contains("/channel/")) "channel" else "group"),
+                    status = o.optString("status", "PENDING"),
+                    sourceGroup = o.optString("sourceGroup", ""),
+                    interestScore = o.optInt("interestScore", 0),
+                    isOpened = o.optBoolean("isOpened", false),
+                    note = o.optString("note", "")
                 )
             )
-            if (ok) added++
+            if (inserted) count++
         }
-        return added
+        return count
     }
 }
