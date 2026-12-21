@@ -15,16 +15,16 @@ object SmartEngine {
     private val isBatchValidating = AtomicBoolean(false)
 
     private val groupRegex = Regex(
-        """(?:https?://)?(?:www\.)?chat\.whatsapp\.com/[\s\r\n]*([A-Za-z0-9_-]{18,28})""",
+        """(?:https?\s*://\s*)?(?:www\.)?chat\s*\.\s*whatsapp\s*\.\s*com[\s\r\n]*/(?:invite[\s\r\n]*/)?[\s\r\n]*([A-Za-z0-9_-]{16,32})""",
         RegexOption.IGNORE_CASE
     )
     private val channelRegex = Regex(
-        """(?:https?://)?(?:www\.)?whatsapp\.com/channel/[\s\r\n]*([A-Za-z0-9_-]{15,60})""",
+        """(?:https?\s*://\s*)?(?:www\.)?whatsapp\s*\.\s*com[\s\r\n]*/[\s\r\n]*channel[\s\r\n]*/[\s\r\n]*([A-Za-z0-9_-]{15,64})""",
         RegexOption.IGNORE_CASE
     )
     private val intlPhoneRegex = Regex("""\+(?:\s*\d[\s\-\(\)]*){9,15}""")
     private val nonDigitsRegex = Regex("""[^\d]""")
-    private val invisibleCharsRegex = Regex("""[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]""")
+    private val invisibleCharsRegex = Regex("""[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]""")
     private val tashkeelAndTatweelRegex = Regex("""[\u064B-\u065F\u0670\u0640]""")
     private val chatExportHeaderRegex = Regex("""(?m)^(?=\[?\d{1,4}[/\-\.]\d{1,2}[/\-\.]\d{2,4})""")
 
@@ -34,6 +34,34 @@ object SmartEngine {
         "للنشر", "الكل", "جديد", "الرسمي", "الرسميه", "بدون", "اسم", "على", "في",
         "من", "الى", "عن", "مع", "كل", "هذا", "هذه", "انضمام", "دعوه", "whatsapp", "group", "invite"
     )
+
+    private val htmlHexEntityRegex = Regex("""&#x([0-9a-fA-F]+);""")
+    private val htmlDecEntityRegex = Regex("""&#(\d+);""")
+
+    /**
+     * فك ترميز كيانات HTML (مثل &#x645; للحروف العربية و &#x1f98b; للإيموجي)
+     * ليظهر اسم القروب بالعربية بشكل سليم 100% ويُصنّف بدقة.
+     */
+    fun decodeHtmlEntities(input: String): String {
+        if (!input.contains('&')) return input
+        var out = htmlHexEntityRegex.replace(input) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16)
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        out = htmlDecEntityRegex.replace(out) { m ->
+            val cp = m.groupValues[1].toIntOrNull(10)
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        return out
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#039;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .trim()
+    }
 
     fun cleanInvisibleChars(text: String): String = invisibleCharsRegex.replace(text, "")
 
@@ -66,9 +94,9 @@ object SmartEngine {
     }
 
     fun containsWhatsAppLink(text: String): Boolean {
-        val cleaned = cleanInvisibleChars(text)
-        return cleaned.contains("chat.whatsapp.com", ignoreCase = true) ||
-            cleaned.contains("whatsapp.com/channel", ignoreCase = true)
+        val compact = cleanInvisibleChars(text).replace(Regex("""[\s\r\n]+"""), "")
+        return compact.contains("chat.whatsapp.com", ignoreCase = true) ||
+            compact.contains("whatsapp.com/channel", ignoreCase = true)
     }
 
     private fun normalizeDigits(text: String): String {
@@ -211,22 +239,13 @@ object SmartEngine {
         val totalLinks = groupMatches.size + channelMatches.size
         if (totalLinks == 0) return 0
 
-        val blacklist = db.getBlacklist()
-        val singleLinkMode = (totalLinks == 1)
-        if (singleLinkMode && isBlacklisted(cleaned, blacklist)) return 0
-
         val seenCodes = HashSet<String>()
         var addedCount = 0
 
         for (m in groupMatches) {
             val rawCode = m.groupValues[1].trim()
             val inviteCode = "G:$rawCode"
-            if (rawCode.length < 18 || !seenCodes.add(inviteCode)) continue
-
-            val ctxStart = (m.range.first - 90).coerceAtLeast(0)
-            val ctxEnd = (m.range.last + 40).coerceAtMost(cleaned.length)
-            val localContext = cleaned.substring(ctxStart, ctxEnd)
-            if (!singleLinkMode && isBlacklisted(localContext, blacklist)) continue
+            if (rawCode.length < 16 || !seenCodes.add(inviteCode)) continue
 
             val cleanUrl = "https://chat.whatsapp.com/$rawCode"
             // يبدأ في قسم "أخرى" مؤقتاً حتى يُجلب اسم الرابط الحقيقي ويُصنّف حسب اسمه فقط
@@ -253,11 +272,6 @@ object SmartEngine {
             val rawCode = m.groupValues[1].trim()
             val inviteCode = "C:$rawCode"
             if (rawCode.length < 15 || !seenCodes.add(inviteCode)) continue
-
-            val ctxStart = (m.range.first - 90).coerceAtLeast(0)
-            val ctxEnd = (m.range.last + 40).coerceAtMost(cleaned.length)
-            val localContext = cleaned.substring(ctxStart, ctxEnd)
-            if (!singleLinkMode && isBlacklisted(localContext, blacklist)) continue
 
             val cleanUrl = "https://whatsapp.com/channel/$rawCode"
             val inserted = db.insertLink(
@@ -351,10 +365,8 @@ object SmartEngine {
             conn.disconnect()
 
             val titleMatch = Regex("""<meta\s+property="og:title"\s+content="([^"]+)"""").find(html)
-            val fetched = titleMatch?.groupValues?.get(1)?.trim()
-                ?.replace("&amp;", "&")
-                ?.replace("&#039;", "'")
-                ?.replace("&quot;", "\"") ?: ""
+            val rawTitle = titleMatch?.groupValues?.get(1)?.trim() ?: ""
+            val fetched = decodeHtmlEntities(rawTitle)
 
             val lowerHtml = html.lowercase()
             val isGenericOrEmpty = fetched.isBlank() ||

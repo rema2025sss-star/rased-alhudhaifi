@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var onlySavedMode = false
     private var onlyProtectedMode = false
     private var hideOpenedMode = false
+    private var lastPromptedClipText = ""
     private var currentLinks = listOf<GroupLink>()
     private val selectedIds = HashSet<Long>()
     private val dateFmt = SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale("ar"))
@@ -246,6 +247,11 @@ class MainActivity : AppCompatActivity() {
         applySavedThemeMode()
         super.onCreate(savedInstanceState)
         db = DatabaseHelper.getInstance(this)
+        val catsInit = db.getCategoriesMap()
+        db.fixEncodedNamesAndRecategorize(
+            decoder = { SmartEngine.decodeHtmlEntities(it) },
+            categorizer = { name, type -> SmartEngine.detectCategoryByLinkName(name, catsInit, type) }
+        )
         RasedHelpers.initInterestNotifier(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -284,7 +290,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val appSubTv = TextView(this).apply {
-            text = "الإصدار 3.0 النهائي • النسخة الاحترافية الكاملة"
+            text = "الإصدار 3.0.3 • يدعم بطاقات الدعوة والروابط المقسومة"
             setTextColor(Color.parseColor("#BFDBFE"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
@@ -739,6 +745,48 @@ class MainActivity : AppCompatActivity() {
         refreshUI()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || WhatsAppAccessibilityService.isRunning) return
+        checkClipboardForWhatsAppLink()
+    }
+
+    private fun checkClipboardForWhatsAppLink() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: return
+            if (clip.isBlank() || clip == lastPromptedClipText) return
+            if (!SmartEngine.containsWhatsAppLink(clip)) return
+            val code = SmartEngine.extractInviteCode(clip)
+            if (code.isNotEmpty() && db.getLinks().any { it.inviteCode == code }) {
+                lastPromptedClipText = clip
+                return
+            }
+            lastPromptedClipText = clip
+            AlertDialog.Builder(this)
+                .setTitle("📋 تم اكتشاف رابط واتساب في الحافظة")
+                .setMessage("هل تريد إضافته إلى راصد القروبات وجلب اسمه وتصنيفه تلقائياً؟")
+                .setPositiveButton("إضافة الآن") { _, _ ->
+                    val added = SmartEngine.processMessageBlock(
+                        db = db,
+                        blockText = clip,
+                        runId = System.currentTimeMillis(),
+                        saudiOnly = false,
+                        sourceGroup = "الحافظة اليدوية",
+                        whitelistEnabled = prefs().getBoolean("whitelist_enabled", false)
+                    )
+                    if (added > 0) {
+                        Toast.makeText(this, "✅ تمت إضافة $added رابط من الحافظة", Toast.LENGTH_SHORT).show()
+                        refreshUI()
+                    } else {
+                        Toast.makeText(this, "الرابط موجود مسبقاً في قائمتك", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("تجاهل", null)
+                .show()
+        } catch (_: Exception) {}
+    }
+
     private fun setupSpinners() {
         val cats = mutableListOf("الكل").apply { addAll(db.getCategoriesMap().keys) }
         categorySpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
@@ -958,11 +1006,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSpeedDialog() {
-        val levels = arrayOf("فائق (أسرع ما يمكن)", "متوازن (موصى به)", "هادئ (للأجهزة البطيئة)")
+        val levels = arrayOf(
+            "فائق (أسرع ما يمكن)",
+            "متوازن",
+            "هادئ (للأجهزة البطيئة)",
+            "🤖 تلقائي ذكي (موصى به — يتكيّف مع الوضع)"
+        )
         AlertDialog.Builder(this)
             .setTitle("اختر سرعة الطيار الآلي")
-            .setSingleChoiceItems(levels, prefs().getInt("speed_level", 1)) { d, w ->
+            .setSingleChoiceItems(levels, prefs().getInt("speed_level", 3)) { d, w ->
                 prefs().edit().putInt("speed_level", w).apply()
+                val msg = if (w == 3) "🤖 تم تفعيل السرعة التلقائية الذكية" else "✅ تم تحديث مستوى السرعة"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 d.dismiss()
             }.show()
     }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.alhudhaifi.rased"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "3.0.1"
+        versionCode = 17
+        versionName = "3.0.3"
     }
 
     signingConfigs {

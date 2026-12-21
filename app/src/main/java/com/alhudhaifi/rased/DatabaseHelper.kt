@@ -338,6 +338,30 @@ class DatabaseHelper private constructor(context: Context) :
     }
 
     @Synchronized
+    fun fixEncodedNamesAndRecategorize(
+        decoder: (String) -> String,
+        categorizer: (String, String) -> String
+    ): Int {
+        val all = getLinks()
+        var fixed = 0
+        for (item in all) {
+            if (!item.name.contains("&#") && !item.name.contains("&amp;") && !item.name.contains("&quot;")) continue
+            val decoded = decoder(item.name)
+            if (decoded.isNotBlank() && decoded != item.name) {
+                val newCat = categorizer(decoded, item.linkType)
+                val cv = ContentValues().apply {
+                    put("name", decoded)
+                    put("category", newCat)
+                }
+                writableDatabase.update("links", cv, "id = ?", arrayOf(item.id.toString()))
+                fixed++
+            }
+        }
+        if (fixed > 0) onDataChanged?.invoke()
+        return fixed
+    }
+
+    @Synchronized
     fun recategorizeAllLinks(categorizer: (String, String) -> String): Int {
         val all = getLinks()
         var updated = 0

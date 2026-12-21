@@ -11,6 +11,9 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.BatteryManager
+import android.os.PowerManager
+import android.net.NetworkCapabilities
+import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -55,6 +58,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private var recoveryAttempts = 0
     private var tickCount = 0
     private var readMoreClicksOnScreen = 0
+    private val copiedInviteCardsInGroup = HashSet<String>()
+    private var isCopyingInviteCard = false
     private val visitedInPhase = HashSet<String>()
     private var currentGroupName = ""
     private var currentGroupListTime = ""
@@ -81,13 +86,53 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private fun isWhitelistEnabled(): Boolean = prefs().getBoolean("whitelist_enabled", false)
 
     // تأخير عشوائي طبيعي (Human-like Delay) لتقليل الضغط على واتساب وذاكرة الهاتف
-    private fun stepDelay(): Long {
-        val base = when (prefs().getInt("speed_level", 1)) {
-            0 -> 680L
-            2 -> 1650L
-            else -> 1100L
+    private fun isInternetConnected(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            false
         }
-        return base + Random.nextLong(120L, 380L)
+    }
+
+    private fun isDeviceUnderLoadOrPowerSave(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (pm.isPowerSaveMode) return true
+            val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            level in 1..25 && !bm.isCharging
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * يحدد السرعة الفعلية:
+     * 0 = فائق | 1 = متوازن | 2 = هادئ
+     * في الوضع التلقائي الذكي (3):
+     * - توفير الطاقة أو بطارية <= 25% -> هادئ (2) لمنع التهنيق
+     * - تعافي من ضغطة خاطئة أو بطء استجابة الشاشة -> متوازن (1)
+     * - الإنترنت مقطوع/محجوب -> فائق (0) لأقصى سرعة بدقة كاملة
+     * - الإنترنت متصل -> متوازن (1) لتفادي تحميل الوسائط أو قفز الرسائل
+     */
+    private fun effectiveSpeedLevel(): Int {
+        val pref = prefs().getInt("speed_level", 3)
+        if (pref in 0..2) return pref
+        if (isDeviceUnderLoadOrPowerSave()) return 2
+        if (recoveryAttempts > 0 || unchangedScreenScrolls > 0) return 1
+        return if (!isInternetConnected()) 0 else 1
+    }
+
+    private fun stepDelay(): Long {
+        return when (effectiveSpeedLevel()) {
+            0 -> 340L + Random.nextLong(60L, 140L)      // فائق: ~0.40 - 0.48 ثانية
+            2 -> 1600L + Random.nextLong(150L, 350L)    // هادئ: ~1.75 - 1.95 ثانية
+            else -> 1000L + Random.nextLong(120L, 320L) // متوازن: ~1.12 - 1.32 ثانية
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -299,9 +344,15 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 phase == Phase.PREPARE_ARCHIVED -> "📦 المؤرشفة"
                 else -> "🔍 القائمة"
             }
-            floatingStatusView?.text = "$modeText • $totalFoundThisRun"
+            floatingStatusView?.text = "$modeText • $totalGroupsScannedThisRun ق | $totalFoundThisRun ر"
             floatingPauseBtn?.text = if (isPaused) "▶" else "⏸"
         }
+    }
+
+    fun onExternalLinksAdded(count: Int) {
+        if (count <= 0) return
+        totalFoundThisRun += count
+        updateFloatingStatus()
     }
 
     private fun removeFloatingControls() {
@@ -361,6 +412,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         wrongPackageTicks = 0
         recoveryAttempts = 0
         readMoreClicksOnScreen = 0
+        copiedInviteCardsInGroup.clear()
+        isCopyingInviteCard = false
         visitedInPhase.clear()
         emptyListScrolls = 0
         scrollsInGroup = 0
@@ -400,7 +453,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     private fun tick() {
-        if (!isRunning || isPaused) return
+        if (!isRunning || isPaused || isCopyingInviteCard) return
 
         // حماية البطارية: إيقاف تلقائي عند انخفاضها عن 15% بدون شحن
         tickCount++
@@ -456,6 +509,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     lastScreenSignature = ""
                     unchangedScreenScrolls = 0
                     readMoreClicksOnScreen = 0
+                    copiedInviteCardsInGroup.clear()
+                    isCopyingInviteCard = false
+        copiedInviteCardsInGroup.clear()
+        isCopyingInviteCard = false
                     latestBottomFingerprint = ""
                     recoveryAttempts = 0
                     emptyListScrolls = 0
@@ -530,6 +587,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             Phase.SEEK_GROUP_TOP -> {
                 if (!ensureInConversationOrRecover(root)) return
                 if (handleIfPrivateChat(root)) return
+                if (dismissBottomBannerIfPresent(root)) {
+                    handler.postDelayed({ tick() }, 350L)
+                    return
+                }
 
                 val nav = inspectScreen(root, targetFp = "", extractLinks = false)
                 if (nav.screenSignature.isNotEmpty() && nav.screenSignature == lastScreenSignature) {
@@ -539,21 +600,23 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     unchangedScreenScrolls = 0
                 }
 
-                // التحقق 3 مرات (مع مهلة إضافية لتحميل الرسائل القديمة) قبل الجزم بالوصول لأول رسالة
-                val reachedTop = nav.reachedTopBanner || unchangedScreenScrolls >= 3
+                // التحقق مرتين بعد ثبات الشاشة (مع مهلة تحميل للرسائل القديمة) قبل الجزم بالوصول لأول رسالة
+                val reachedTop = nav.reachedTopBanner || unchangedScreenScrolls >= 2
                 if (reachedTop) {
                     lastScreenSignature = ""
                     unchangedScreenScrolls = 0
                     readMoreClicksOnScreen = 0
+                    copiedInviteCardsInGroup.clear()
+                    isCopyingInviteCard = false
                     latestBottomFingerprint = ""
                     scrollsInGroup = 0
                     phase = Phase.SCAN_DOWN_TO_BOTTOM
                     updateFloatingStatus()
-                    handler.postDelayed({ tick() }, 500L)
+                    handler.postDelayed({ tick() }, 350L)
                 } else {
                     scrollsInGroup++
-                    val waitAfterSwipe = if (unchangedScreenScrolls > 0) 1500L else 550L
-                    performSwipe(isUp = true, highOverlap = false, fast = true) {
+                    val waitAfterSwipe = if (unchangedScreenScrolls > 0) 900L else 220L
+                    performSwipe(isUp = true, highOverlap = false, fast = true, turbo = true) {
                         handler.postDelayed({ tick() }, waitAfterSwipe)
                     }
                 }
@@ -575,20 +638,22 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     unchangedScreenScrolls = 0
                 }
 
-                val reachedStart = nav.hitCheckpoint || nav.reachedTopBanner || unchangedScreenScrolls >= 3
+                val reachedStart = nav.hitCheckpoint || nav.reachedTopBanner || unchangedScreenScrolls >= 2
                 if (reachedStart) {
                     lastScreenSignature = ""
                     unchangedScreenScrolls = 0
                     readMoreClicksOnScreen = 0
+                    copiedInviteCardsInGroup.clear()
+                    isCopyingInviteCard = false
                     latestBottomFingerprint = ""
                     scrollsInGroup = 0
                     phase = Phase.SCAN_DOWN_TO_BOTTOM
                     updateFloatingStatus()
-                    handler.postDelayed({ tick() }, 500L)
+                    handler.postDelayed({ tick() }, 350L)
                 } else {
                     scrollsInGroup++
-                    val waitAfterSwipe = if (unchangedScreenScrolls > 0) 1400L else stepDelay()
-                    performSwipe(isUp = true, highOverlap = true, fast = false) {
+                    val waitAfterSwipe = if (unchangedScreenScrolls > 0) 900L else 360L
+                    performSwipe(isUp = true, highOverlap = false, fast = true, turbo = false) {
                         handler.postDelayed({ tick() }, waitAfterSwipe)
                     }
                 }
@@ -598,11 +663,17 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             Phase.SCAN_DOWN_TO_BOTTOM -> {
                 if (!ensureInConversationOrRecover(root)) return
                 if (handleIfPrivateChat(root)) return
+                if (dismissBottomBannerIfPresent(root)) {
+                    handler.postDelayed({ tick() }, 350L)
+                    return
+                }
+
+                val isHighSpeed = effectiveSpeedLevel() == 0
 
                 // 1) فتح جميع أزرار "قراءة المزيد" الظاهرة على الشاشة (حتى 12 رسالة مطوية في الشاشة الواحدة)
                 if (readMoreClicksOnScreen < 12 && clickByExactOrContains(root, listOf("قراءة المزيد", "Read more"))) {
                     readMoreClicksOnScreen++
-                    handler.postDelayed({ tick() }, 480L)
+                    handler.postDelayed({ tick() }, if (isHighSpeed) 320L else 480L)
                     return
                 }
 
@@ -614,6 +685,15 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 }
                 if (scanResult.latestFp.isNotEmpty()) {
                     latestBottomFingerprint = scanResult.latestFp
+                }
+
+                // 2ب) التقاط بطاقات الدعوة المخفية عبر الضغط المطوّل -> نسخ -> قراءة الحافظة
+                val inviteCard = findUncopiedInviteCard(root)
+                if (inviteCard != null) {
+                    val (cardNode, cardKey) = inviteCard
+                    copiedInviteCardsInGroup.add(cardKey)
+                    copyInviteCardViaLongPress(cardNode)
+                    return
                 }
 
                 // 3) كشف الوصول الفعلي لآخر رسالة في أسفل القروب
@@ -629,8 +709,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 } else {
                     scrollsInGroup++
                     readMoreClicksOnScreen = 0
-                    // تمرير نزولي هادئ بتداخل عالٍ (~38%) لضمان عدم تفويت أي رسالة قصيرة
-                    performSwipe(isUp = false, highOverlap = true, fast = false) {
+                    copiedInviteCardsInGroup.clear()
+                    isCopyingInviteCard = false
+                    // تمرير نزولي متداخل (~38%) دائماً لضمان عدم تفويت أي رابط، مع تسريع السحبة في وضع السرعة العالية
+                    performSwipe(isUp = false, highOverlap = true, fast = isHighSpeed) {
                         handler.postDelayed({ tick() }, stepDelay())
                     }
                 }
@@ -638,6 +720,16 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
             Phase.IDLE -> {}
         }
+    }
+
+    // إغلاق لافتات واتساب السفلية (مثل: "ستتلقى إشعارات فقط لعمليات @الذكر... موافق") لتوسيع مساحة الفحص
+    private fun dismissBottomBannerIfPresent(root: AccessibilityNodeInfo): Boolean {
+        val allText = collectAllText(root)
+        val hasBanner = allText.contains("ستتلقى إشعارات فقط") ||
+            allText.contains("عمليات @الذكر") ||
+            allText.contains("You'll only get notifications for @mentions", ignoreCase = true)
+        if (!hasBanner) return false
+        return clickByLabelWithOptionalCount(root, listOf("موافق", "حسناً", "حسنا", "OK", "Got it"), minYRatio = 0.65f)
     }
 
     // التعافي التلقائي من الضغطة الخاطئة (صورة / فيديو / نافذة منبثقة / معلومات قروب)
@@ -1090,6 +1182,20 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 added += SmartEngine.processMessageBlock(db, txt, currentRunId, saudiOnly, sourceGroup = currentGroupName, whitelistEnabled = isWhitelistEnabled())
             }
         }
+        // فحص احتياطي لكامل نص الشاشة (بدون ترويسة القروب العلوية حتى لا تمنع أرقام الأعضاء الالتقاط)
+        if (extractLinks) {
+            val fullScreenText = collectAllText(root)
+            if (SmartEngine.containsWhatsAppLink(fullScreenText)) {
+                added += SmartEngine.processMessageBlock(
+                    db = db,
+                    blockText = fullScreenText,
+                    runId = currentRunId,
+                    saudiOnly = false,
+                    sourceGroup = currentGroupName,
+                    whitelistEnabled = isWhitelistEnabled()
+                )
+            }
+        }
         return ScanResult(added, hit, latestFp, sigBuilder.toString(), reachedTop)
     }
 
@@ -1116,6 +1222,101 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         for (i in 0 until node.childCount) {
             collectMessageNodeRichText(node.getChild(i), sb)
         }
+    }
+
+    private fun findUncopiedInviteCard(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo, String>? {
+        val listNode = findScrollableList(root) ?: return null
+        val screenH = resources.displayMetrics.heightPixels
+        val rect = Rect()
+        for (i in 0 until listNode.childCount) {
+            val item = listNode.getChild(i) ?: continue
+            val sb = StringBuilder()
+            collectMessageNodeRichText(item, sb)
+            val txt = sb.toString()
+            val isInviteCard =
+                txt.contains("دعوة للانضمام") ||
+                txt.contains("الانضمام إلى المجموعة") ||
+                txt.contains("عرض المجموعة") ||
+                txt.contains("عرض القناة") ||
+                txt.contains("متابعة القناة") ||
+                txt.contains("Invite to group", ignoreCase = true) ||
+                txt.contains("Join group", ignoreCase = true) ||
+                txt.contains("View group", ignoreCase = true) ||
+                txt.contains("View channel", ignoreCase = true)
+            val hasTruncatedLink = SmartEngine.containsWhatsAppLink(txt) && (txt.contains("…") || txt.contains("..."))
+            if (!isInviteCard && !hasTruncatedLink) continue
+            // إذا كان الرابط النصي ظاهراً كاملاً وغير مقصوص، فقد تم التقاطه دون حاجة للنسخ
+            if (!hasTruncatedLink && SmartEngine.containsWhatsAppLink(txt)) continue
+
+            item.getBoundsInScreen(rect)
+            // التأكد أن البطاقة داخل المنطقة المرئية الآمنة للشاشة
+            if (rect.height() < dp(40) || rect.centerY() < screenH * 0.14f || rect.centerY() > screenH * 0.84f) continue
+
+            val key = buildMessageFingerprint(txt).ifEmpty { txt.trim().take(60) }
+            if (key.isEmpty() || key in copiedInviteCardsInGroup) continue
+            return Pair(item, key)
+        }
+        return null
+    }
+
+    private fun copyInviteCardViaLongPress(cardNode: AccessibilityNodeInfo) {
+        isCopyingInviteCard = true
+        val rect = Rect()
+        cardNode.getBoundsInScreen(rect)
+        val x = rect.centerX().toFloat()
+        val y = rect.centerY().toFloat()
+
+        // 1) الضغط المطوّل على بطاقة الدعوة لإظهار شريط النسخ العلوي
+        performLongPressAt(x, y) {
+            handler.postDelayed({
+                if (!isRunning || isPaused) {
+                    isCopyingInviteCard = false
+                    return@postDelayed
+                }
+                val selRoot = rootInActiveWindow
+                val copied = selRoot != null && (
+                    clickByContentDesc(selRoot, listOf("نسخ", "Copy")) ||
+                    clickByExactText(selRoot, listOf("نسخ", "Copy"))
+                )
+                if (copied) {
+                    // 2) فتح الجسر الشفاف لجزء من الثانية لقراءة الرابط من الحافظة بشكل نظامي
+                    handler.postDelayed({
+                        try {
+                            val bridge = Intent(this, ClipboardBridgeActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                                putExtra("run_id", currentRunId)
+                                putExtra("source_group", currentGroupName)
+                                putExtra("saudi_only", isSaudiOnlyFilter())
+                                putExtra("whitelist_enabled", isWhitelistEnabled())
+                            }
+                            startActivity(bridge)
+                        } catch (_: Exception) {}
+                        handler.postDelayed({
+                            isCopyingInviteCard = false
+                            tick()
+                        }, 650L)
+                    }, 260L)
+                } else {
+                    // إلغاء التحديد إن لم يظهر زر النسخ
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    handler.postDelayed({
+                        isCopyingInviteCard = false
+                        tick()
+                    }, 450L)
+                }
+            }, 480L)
+        }
+    }
+
+    private fun performLongPressAt(x: Float, y: Float, onDone: () -> Unit) {
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 620L))
+            .build()
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
+            override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
+        }, null)
     }
 
     private fun clickMoreOptionsMenu(root: AccessibilityNodeInfo): Boolean {
@@ -1338,19 +1539,29 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     // تمرير متداخل وهادئ (highOverlap = true -> تداخل ~38%) أو تمرير سريع (fast = true للصعود للبداية)
-    private fun performSwipe(isUp: Boolean, highOverlap: Boolean, fast: Boolean = false, onDone: () -> Unit) {
+    private fun performSwipe(
+        isUp: Boolean,
+        highOverlap: Boolean,
+        fast: Boolean = false,
+        turbo: Boolean = false,
+        onDone: () -> Unit
+    ) {
         val dm = resources.displayMetrics
         val x = dm.widthPixels * 0.5f
         val startY: Float
         val endY: Float
         if (isUp) {
-            startY = dm.heightPixels * (if (highOverlap) 0.32f else 0.22f)
-            endY = dm.heightPixels * (if (highOverlap) 0.70f else 0.86f)
+            startY = dm.heightPixels * (if (turbo) 0.18f else if (highOverlap) 0.32f else 0.22f)
+            endY = dm.heightPixels * (if (turbo) 0.88f else if (highOverlap) 0.70f else 0.86f)
         } else {
             startY = dm.heightPixels * (if (highOverlap) 0.72f else 0.80f)
             endY = dm.heightPixels * (if (highOverlap) 0.34f else 0.18f)
         }
-        val duration = if (fast) 260L else 420L
+        val duration = when {
+            turbo -> 95L
+            fast -> 180L
+            else -> 400L
+        }
         val path = Path().apply { moveTo(x, startY); lineTo(x, endY) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
