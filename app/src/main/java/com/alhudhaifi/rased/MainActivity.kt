@@ -295,7 +295,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val appSubTv = TextView(this).apply {
-            text = "الإصدار 3.0.4 • نسخ صامت للبطاقات وسرعة ذكية"
+            text = "الإصدار 3.0.6 • درع استقرار شامل + تشخيص تلقائي"
             setTextColor(Color.parseColor("#BFDBFE"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
@@ -748,6 +748,23 @@ class MainActivity : AppCompatActivity() {
         updateAutoButtonText(WhatsAppAccessibilityService.isRunning)
         SmartEngine.retryPendingNames(db, prefs().getBoolean("whitelist_enabled", false))
         refreshUI()
+        showLastCrashIfAny()
+    }
+
+    private fun showLastCrashIfAny() {
+        val crash = prefs().getString("last_crash_log", "") ?: ""
+        if (crash.isBlank()) return
+        prefs().edit().remove("last_crash_log").apply()
+        AlertDialog.Builder(this)
+            .setTitle("⚠️ تقرير آخر توقف مفاجئ")
+            .setMessage(crash.take(900))
+            .setPositiveButton("نسخ التقرير") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("rased_crash", crash))
+                Toast.makeText(this, "✅ تم نسخ التقرير — أرسله لي لإصلاحه فوراً", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

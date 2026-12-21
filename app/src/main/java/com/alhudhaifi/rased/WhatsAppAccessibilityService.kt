@@ -158,8 +158,23 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun installCrashRecorder(ctx: Context) {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val trace = android.util.Log.getStackTraceString(throwable).take(1500)
+                ctx.getSharedPreferences("rased_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash_log", "[${thread.name}] $trace")
+                    .commit()
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        installCrashRecorder(applicationContext)
         instance = this
         db = DatabaseHelper.getInstance(this)
         RasedHelpers.initInterestNotifier(this)
@@ -173,12 +188,14 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val evtPkg = event?.packageName?.toString() ?: return
-        if (evtPkg != PKG_MESSENGER && evtPkg != PKG_BUSINESS) return
-        if (!isRunning && event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            val root = rootInActiveWindow ?: return
-            scanVisibleMessages(root, runId = 0)
-        }
+        try {
+            val evtPkg = event?.packageName?.toString() ?: return
+            if (evtPkg != PKG_MESSENGER && evtPkg != PKG_BUSINESS) return
+            if (!isRunning && event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+                val root = rootInActiveWindow ?: return
+                scanVisibleMessages(root, runId = 0)
+            }
+        } catch (_: Throwable) {}
     }
 
     override fun onInterrupt() {
@@ -338,7 +355,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     private fun updateFloatingStatus() {
         handler.post {
-            val shortGroup = if (currentGroupName.length > 14) currentGroupName.take(14) + "…" else currentGroupName
+            try {
+                val shortGroup = if (currentGroupName.length > 14) currentGroupName.take(14) + "…" else currentGroupName
             val modeText = when {
                 isPaused -> "⏸ مؤقت"
                 isAutoPaused -> "⏸ بانتظار واتساب"
@@ -355,6 +373,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             }
             floatingStatusView?.text = "$speedBadge $modeText • $totalGroupsScannedThisRun ق | $totalFoundThisRun ر"
             floatingPauseBtn?.text = if (isPaused) "▶" else "⏸"
+            } catch (_: Throwable) {}
         }
     }
 
@@ -491,6 +510,17 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     private fun tick() {
+        try {
+            tickInternal()
+        } catch (_: Throwable) {
+            isCopyingInviteCard = false
+            if (isRunning && !isPaused) {
+                handler.postDelayed({ tick() }, 900L)
+            }
+        }
+    }
+
+    private fun tickInternal() {
         if (!isRunning || isPaused || isCopyingInviteCard) return
 
         // حماية البطارية: إيقاف تلقائي عند انخفاضها عن 15% بدون شحن
@@ -1344,6 +1374,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         // 1) الضغط المطوّل على بطاقة الدعوة لإظهار شريط النسخ العلوي
         performLongPressAt(x, y) {
             handler.postDelayed({
+                try {
                 if (!isRunning || isPaused) {
                     isCopyingInviteCard = false
                     return@postDelayed
@@ -1372,26 +1403,43 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                         }, 650L)
                     }, 260L)
                 } else {
-                    // إلغاء التحديد إن لم يظهر زر النسخ
-                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    // إلغاء التحديد فقط إذا كان شريط التحديد ظاهراً فعلاً (حتى لا يخرج من القروب بالخطأ)
+                    if (selRoot != null && (
+                            clickByContentDesc(selRoot, listOf("التنقل إلى أعلى", "رجوع", "Navigate up", "Back")) ||
+                            collectAllText(selRoot).contains("1")
+                        )) {
+                        // تم إلغاء التحديد بأمان
+                    }
                     handler.postDelayed({
                         isCopyingInviteCard = false
                         tick()
                     }, 450L)
+                }
+                } catch (_: Throwable) {
+                    isCopyingInviteCard = false
+                    if (isRunning && !isPaused) handler.postDelayed({ tick() }, 600L)
                 }
             }, 480L)
         }
     }
 
     private fun performLongPressAt(x: Float, y: Float, onDone: () -> Unit) {
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 620L))
-            .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
-            override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
-        }, null)
+        val dm = resources.displayMetrics
+        val safeX = x.coerceIn(2f, (dm.widthPixels - 2).coerceAtLeast(10).toFloat())
+        val safeY = y.coerceIn(2f, (dm.heightPixels - 2).coerceAtLeast(10).toFloat())
+        try {
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 620L))
+                .build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
+                override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
+            }, null)
+            if (!dispatched) onDone()
+        } catch (_: Throwable) {
+            onDone()
+        }
     }
 
     private fun clickMoreOptionsMenu(root: AccessibilityNodeInfo): Boolean {
@@ -1627,29 +1675,38 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         val winW = if (activeWindowBounds.width() > 100) activeWindowBounds.width().toFloat() else dm.widthPixels.toFloat()
         val winH = if (activeWindowBounds.height() > 100) activeWindowBounds.height().toFloat() else dm.heightPixels.toFloat()
 
-        val x = winLeft + winW * 0.5f
-        val startY: Float
-        val endY: Float
+        val maxW = (dm.widthPixels - 2).coerceAtLeast(10).toFloat()
+        val maxH = (dm.heightPixels - 2).coerceAtLeast(10).toFloat()
+        val x = (winLeft + winW * 0.5f).coerceIn(2f, maxW)
+        val rawStartY: Float
+        val rawEndY: Float
         if (isUp) {
-            startY = winTop + winH * (if (turbo) 0.18f else if (highOverlap) 0.32f else 0.22f)
-            endY = winTop + winH * (if (turbo) 0.88f else if (highOverlap) 0.70f else 0.86f)
+            rawStartY = winTop + winH * (if (turbo) 0.18f else if (highOverlap) 0.32f else 0.22f)
+            rawEndY = winTop + winH * (if (turbo) 0.88f else if (highOverlap) 0.70f else 0.86f)
         } else {
-            startY = winTop + winH * (if (highOverlap) 0.72f else 0.80f)
-            endY = winTop + winH * (if (highOverlap) 0.34f else 0.18f)
+            rawStartY = winTop + winH * (if (highOverlap) 0.72f else 0.80f)
+            rawEndY = winTop + winH * (if (highOverlap) 0.34f else 0.18f)
         }
+        val startY = rawStartY.coerceIn(2f, maxH)
+        val endY = rawEndY.coerceIn(2f, maxH)
         val duration = when {
             turbo -> 95L
             fast -> 180L
             else -> 400L
         }
-        val path = Path().apply { moveTo(x, startY); lineTo(x, endY) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
-            .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
-            override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
-        }, null)
+        try {
+            val path = Path().apply { moveTo(x, startY); lineTo(x, endY) }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                .build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
+                override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
+            }, null)
+            if (!dispatched) onDone()
+        } catch (_: Throwable) {
+            onDone()
+        }
     }
 
     private fun collectAllText(root: AccessibilityNodeInfo): String {
@@ -1658,10 +1715,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return sb.toString()
     }
 
-    private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder) {
-        if (node == null) return
+    private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int = 0) {
+        if (node == null || depth > 32) return
         if (!node.text.isNullOrBlank()) sb.append(node.text).append("\n")
-        for (i in 0 until node.childCount) collectText(node.getChild(i), sb)
+        for (i in 0 until node.childCount) collectText(node.getChild(i), sb, depth + 1)
     }
 
     private fun collectAllContentDescriptions(root: AccessibilityNodeInfo): String {
@@ -1670,9 +1727,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return sb.toString()
     }
 
-    private fun collectContentDescriptions(node: AccessibilityNodeInfo?, sb: StringBuilder) {
-        if (node == null) return
+    private fun collectContentDescriptions(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int = 0) {
+        if (node == null || depth > 32) return
         if (!node.contentDescription.isNullOrBlank()) sb.append(node.contentDescription).append("\n")
-        for (i in 0 until node.childCount) collectContentDescriptions(node.getChild(i), sb)
+        for (i in 0 until node.childCount) collectContentDescriptions(node.getChild(i), sb, depth + 1)
     }
 }
