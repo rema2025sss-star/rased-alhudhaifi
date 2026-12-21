@@ -55,6 +55,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private var returnedToAllTab = false
     private var archiveSearchSwipes = 0
     private var wrongPackageTicks = 0
+    private var isAutoPaused = false
+    private val activeWindowBounds = Rect()
     private var recoveryAttempts = 0
     private var tickCount = 0
     private var readMoreClicksOnScreen = 0
@@ -262,6 +264,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT
             ).apply {
@@ -338,13 +341,19 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val shortGroup = if (currentGroupName.length > 14) currentGroupName.take(14) + "…" else currentGroupName
             val modeText = when {
                 isPaused -> "⏸ مؤقت"
+                isAutoPaused -> "⏸ بانتظار واتساب"
                 phase == Phase.SEEK_GROUP_TOP -> "⬆ للبداية: $shortGroup"
                 phase == Phase.SEEK_CHECKPOINT -> "⬆ استكمال: $shortGroup"
                 phase == Phase.SCAN_DOWN_TO_BOTTOM -> "⬇ فحص: $shortGroup"
                 phase == Phase.PREPARE_ARCHIVED -> "📦 المؤرشفة"
                 else -> "🔍 القائمة"
             }
-            floatingStatusView?.text = "$modeText • $totalGroupsScannedThisRun ق | $totalFoundThisRun ر"
+            val speedBadge = when (effectiveSpeedLevel()) {
+                0 -> "⚡"
+                2 -> "🐢"
+                else -> "⚖️"
+            }
+            floatingStatusView?.text = "$speedBadge $modeText • $totalGroupsScannedThisRun ق | $totalFoundThisRun ر"
             floatingPauseBtn?.text = if (isPaused) "▶" else "⏸"
         }
     }
@@ -379,6 +388,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
         isRunning = true
         isPaused = false
+        isAutoPaused = false
         tickCount = 0
         onStatusChanged?.invoke(true)
         currentRunId = System.currentTimeMillis()
@@ -442,6 +452,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         val wasRunning = isRunning
         isRunning = false
         isPaused = false
+        isAutoPaused = false
         phase = Phase.IDLE
         targetPackages.clear()
         handler.removeCallbacksAndMessages(null)
@@ -450,6 +461,33 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         if (!msg.isNullOrBlank()) {
             handler.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
         }
+    }
+
+    /**
+     * يبحث عن نافذة واتساب النشطة حتى في وضع الشاشة المقسّمة أو النافذة العائمة
+     * عندما يكون المستخدم يتفاعل مع تطبيق آخر في النصف الثاني من الشاشة.
+     */
+    private fun findWhatsAppRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == currentPackage) {
+            return active
+        }
+        try {
+            val allWindows = windows
+            if (allWindows != null) {
+                for (w in allWindows) {
+                    val r = w.root ?: continue
+                    if (r.packageName?.toString() == currentPackage) {
+                        val b = Rect()
+                        r.getBoundsInScreen(b)
+                        if (b.width() > 100 && b.height() > 100) {
+                            return r
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return null
     }
 
     private fun tick() {
@@ -466,26 +504,24 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             return
         }
 
-        val root = rootInActiveWindow ?: run {
-            handler.postDelayed({ tick() }, stepDelay())
+        val root = findWhatsAppRoot()
+        if (root == null) {
+            wrongPackageTicks++
+            if (wrongPackageTicks >= 2 && !isAutoPaused) {
+                isAutoPaused = true
+                updateFloatingStatus()
+            }
+            // إيقاف مؤقت تلقائي: ينتظر بهدوء حتى عودتك لواتساب ثم يستأنف فوراً من نفس النقطة
+            handler.postDelayed({ tick() }, 1200L)
             return
         }
 
-        val activePkg = root.packageName?.toString() ?: ""
-        if (activePkg != currentPackage) {
-            wrongPackageTicks++
-            if (wrongPackageTicks >= 4) {
-                db.addAlert(
-                    "توقف الطيار الآلي تلقائياً",
-                    "تم الخروج من ${pkgLabel(currentPackage)} أثناء الجولة؛ تم الإيقاف لحماية شاشتك وسيُستكمل من نفس النقطة عند إعادة التشغيل."
-                )
-                stopAutopilot("⏸️ تم إيقاف الطيار الآلي تلقائياً بعد الخروج من واتساب")
-                return
-            }
-            handler.postDelayed({ tick() }, 1000L)
-            return
+        if (isAutoPaused) {
+            isAutoPaused = false
+            updateFloatingStatus()
         }
         wrongPackageTicks = 0
+        root.getBoundsInScreen(activeWindowBounds)
 
         when (phase) {
             Phase.SELECT_GROUPS_TAB -> {
@@ -511,8 +547,6 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     readMoreClicksOnScreen = 0
                     copiedInviteCardsInGroup.clear()
                     isCopyingInviteCard = false
-        copiedInviteCardsInGroup.clear()
-        isCopyingInviteCard = false
                     latestBottomFingerprint = ""
                     recoveryAttempts = 0
                     emptyListScrolls = 0
@@ -692,6 +726,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 if (inviteCard != null) {
                     val (cardNode, cardKey) = inviteCard
                     copiedInviteCardsInGroup.add(cardKey)
+                    markInviteCardSeenGlobally(cardKey)
                     copyInviteCardViaLongPress(cardNode)
                     return
                 }
@@ -709,8 +744,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 } else {
                     scrollsInGroup++
                     readMoreClicksOnScreen = 0
-                    copiedInviteCardsInGroup.clear()
-                    isCopyingInviteCard = false
+                    // ملاحظة: لا نمسح copiedInviteCardsInGroup هنا حتى لا تُنسخ نفس البطاقة مرة أخرى بسبب التداخل (~38%)
                     // تمرير نزولي متداخل (~38%) دائماً لضمان عدم تفويت أي رابط، مع تسريع السحبة في وضع السرعة العالية
                     performSwipe(isUp = false, highOverlap = true, fast = isHighSpeed) {
                         handler.postDelayed({ tick() }, stepDelay())
@@ -1224,9 +1258,38 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isInviteCardAlreadySeenGlobally(key: String): Boolean {
+        val set = prefs().getStringSet("seen_invite_cards", emptySet()) ?: emptySet()
+        return key in set
+    }
+
+    private fun markInviteCardSeenGlobally(key: String) {
+        val current = (prefs().getStringSet("seen_invite_cards", emptySet()) ?: emptySet()).toMutableSet()
+        if (current.size > 500) {
+            current.clear()
+        }
+        current.add(key)
+        prefs().edit().putStringSet("seen_invite_cards", current).apply()
+    }
+
+    private fun isInviteCardTitleAlreadyInDb(cardText: String): Boolean {
+        val lines = cardText.lines().map { it.trim() }.filter { line ->
+            line.length in 4..70 &&
+                !line.contains("دعوة للانضمام") &&
+                !line.contains("الانضمام إلى المجموعة") &&
+                !line.contains("عرض المجموعة") &&
+                !line.contains("عرض القناة") &&
+                !line.contains("متابعة القناة") &&
+                !line.contains("Invite to group", ignoreCase = true) &&
+                !line.contains("Join group", ignoreCase = true)
+        }
+        return lines.any { db.hasGroupName(it) }
+    }
+
     private fun findUncopiedInviteCard(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo, String>? {
         val listNode = findScrollableList(root) ?: return null
-        val screenH = resources.displayMetrics.heightPixels
+        val winTop = if (activeWindowBounds.height() > 100) activeWindowBounds.top.toFloat() else 0f
+        val winH = if (activeWindowBounds.height() > 100) activeWindowBounds.height().toFloat() else resources.displayMetrics.heightPixels.toFloat()
         val rect = Rect()
         for (i in 0 until listNode.childCount) {
             val item = listNode.getChild(i) ?: continue
@@ -1250,10 +1313,22 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
             item.getBoundsInScreen(rect)
             // التأكد أن البطاقة داخل المنطقة المرئية الآمنة للشاشة
-            if (rect.height() < dp(40) || rect.centerY() < screenH * 0.14f || rect.centerY() > screenH * 0.84f) continue
+            if (rect.height() < dp(40) || rect.centerY() < winTop + winH * 0.14f || rect.centerY() > winTop + winH * 0.84f) continue
 
+            // 1) إذا كان رابطاً مقصوصاً، نتحقق من بداية كود الدعوة في قاعدة البيانات؛ إن كان موجوداً نتجاهل نسخه تماماً
+            if (hasTruncatedLink) {
+                val partialMatch = Regex("""(?:chat\.whatsapp\.com/(?:invite/)?|whatsapp\.com/channel/)([A-Za-z0-9_-]{10,})""", RegexOption.IGNORE_CASE).find(txt)
+                val prefix = partialMatch?.groupValues?.get(1) ?: ""
+                if (prefix.length >= 10 && db.hasInviteCodePrefix(prefix)) continue
+            }
+
+            // 2) إذا كانت بطاقة دعوة واسم القروب بداخلها موجود مسبقاً في التطبيق أو سبق نسخها في أي قروب آخر، نتجاهل نسخها
             val key = buildMessageFingerprint(txt).ifEmpty { txt.trim().take(60) }
-            if (key.isEmpty() || key in copiedInviteCardsInGroup) continue
+            if (key.isEmpty() || key in copiedInviteCardsInGroup || isInviteCardAlreadySeenGlobally(key)) continue
+            if (isInviteCard && (isInviteCardTitleAlreadyInDb(txt) || SmartEngine.isBlacklisted(txt, db.getBlacklist()))) {
+                markInviteCardSeenGlobally(key)
+                continue
+            }
             return Pair(item, key)
         }
         return null
@@ -1283,7 +1358,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     handler.postDelayed({
                         try {
                             val bridge = Intent(this, ClipboardBridgeActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                                 putExtra("run_id", currentRunId)
                                 putExtra("source_group", currentGroupName)
                                 putExtra("saudi_only", isSaudiOnlyFilter())
@@ -1547,15 +1622,20 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         onDone: () -> Unit
     ) {
         val dm = resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
+        val winLeft = if (activeWindowBounds.width() > 100) activeWindowBounds.left.toFloat() else 0f
+        val winTop = if (activeWindowBounds.height() > 100) activeWindowBounds.top.toFloat() else 0f
+        val winW = if (activeWindowBounds.width() > 100) activeWindowBounds.width().toFloat() else dm.widthPixels.toFloat()
+        val winH = if (activeWindowBounds.height() > 100) activeWindowBounds.height().toFloat() else dm.heightPixels.toFloat()
+
+        val x = winLeft + winW * 0.5f
         val startY: Float
         val endY: Float
         if (isUp) {
-            startY = dm.heightPixels * (if (turbo) 0.18f else if (highOverlap) 0.32f else 0.22f)
-            endY = dm.heightPixels * (if (turbo) 0.88f else if (highOverlap) 0.70f else 0.86f)
+            startY = winTop + winH * (if (turbo) 0.18f else if (highOverlap) 0.32f else 0.22f)
+            endY = winTop + winH * (if (turbo) 0.88f else if (highOverlap) 0.70f else 0.86f)
         } else {
-            startY = dm.heightPixels * (if (highOverlap) 0.72f else 0.80f)
-            endY = dm.heightPixels * (if (highOverlap) 0.34f else 0.18f)
+            startY = winTop + winH * (if (highOverlap) 0.72f else 0.80f)
+            endY = winTop + winH * (if (highOverlap) 0.34f else 0.18f)
         }
         val duration = when {
             turbo -> 95L

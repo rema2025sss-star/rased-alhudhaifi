@@ -68,6 +68,31 @@ class DatabaseHelper private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "rased_alhudhaifi_v2.db", null, 4) {
 
     companion object {
+        val EXTENDED_DEFAULT_BLACKLIST = listOf(
+            // العقارات والمقاولات وما يميل إليها
+            "عقار", "عقارات", "العقار", "العقارات", "عقاري", "عقارية", "عقاريه",
+            "شقق", "شقة", "شقه", "أراضي", "اراضي", "أرض", "ارض", "فلل", "فيلا", "دبلكس", "دوبلكس",
+            "إيجار", "ايجار", "للإيجار", "للايجار", "تمليك", "مخططات", "عمارة", "عماره", "عمائر",
+            "استراحة", "استراحه", "استراحات", "شاليه", "شاليهات", "سكن", "سكنية", "تجارية",
+            "سمسار", "سماسرة", "وسيط عقاري", "مكتب عقار", "مكاتب عقارية", "تمويل عقاري", "رهن عقاري",
+            "مقاولات", "مقاول", "بناء", "تشطيب", "ترميم", "تطوير عقاري", "استثمار عقاري",
+            // الجنسيات والجاليات والمغتربين وما يميل إليها
+            "جالية", "جاليه", "الجالية", "الجاليه", "جاليات", "جنسيات", "جنسية", "جنسيه",
+            "مغتربين", "المغتربين", "مغترب", "مقيمين", "المقيمين", "وافدين", "الوافدين",
+            "مصر", "مصري", "مصرية", "مصريه", "مصريين", "المصريين", "صعيد", "القاهرة",
+            "السودان", "سودان", "سوداني", "سودانية", "سودانيه", "سودانيين", "السودانيين",
+            "اليمن", "يمن", "يمني", "يمنية", "يمنيه", "يمنيين", "اليمنيين", "صنعاء", "عدن", "تعز",
+            "سوريا", "سوري", "سورية", "سوريه", "سوريين", "السوريين", "شام", "دمشق", "حلب",
+            "الأردن", "الاردن", "أردني", "اردني", "أردنية", "اردنية", "اردنيه", "أردنيين", "اردنيين",
+            "فلسطين", "فلسطيني", "فلسطينية", "فلسطينيه", "فلسطينيين", "غزة",
+            "المغرب", "مغربي", "مغربية", "مغربيه", "مغاربة", "تونس", "تونسي", "تونسية",
+            "الجزائر", "جزائري", "جزائرية", "العراق", "عراقي", "عراقية", "عراقيين",
+            "لبنان", "لبناني", "لبنانية", "ليبيا", "ليبي", "موريتانيا", "موريتاني",
+            "باكستان", "باكستاني", "الهند", "هندي", "بنغلاديش", "بنغالي", "فلبين", "فلبيني",
+            "إثيوبيا", "اثيوبيا", "إثيوبي", "اثيوبي", "صومال", "صومالي", "إريتريا", "اريتريا", "تشاد", "نيجيريا",
+            "تركيا", "تركي", "أفغانستان", "افغانستان", "أفغاني",
+            "نقل كفالة", "نقل كفاله", "استقدام", "تأشيرات", "تاشيرات", "فيزا", "خادمات", "شغالات", "عاملات منزلية"
+        )
         @Volatile
         private var instance: DatabaseHelper? = null
 
@@ -161,12 +186,7 @@ class DatabaseHelper private constructor(context: Context) :
             }, SQLiteDatabase.CONFLICT_IGNORE)
         }
 
-        val defaultBlacklist = listOf(
-            "عقار", "عقارات", "شقق", "شقة", "شقه", "أراضي", "اراضي", "فلل", "فيلا", "إيجار", "ايجار", "تمليك", "مخططات",
-            "مصر", "مصري", "مصريين", "المصريين", "السودان", "سوداني", "سودانيين", "اليمن", "يمني", "يمنيين",
-            "سوريا", "سوري", "سوريين", "الأردن", "الاردن", "اردني", "فلسطين", "فلسطيني",
-            "المغرب", "مغربي", "تونس", "الجزائر", "العراق", "عراقي", "لبنان", "باكستان", "الهند", "بنغلاديش"
-        )
+        val defaultBlacklist = EXTENDED_DEFAULT_BLACKLIST
         for (w in defaultBlacklist) {
             db.insertWithOnConflict("blacklist", null, ContentValues().apply {
                 put("word", w)
@@ -213,11 +233,38 @@ class DatabaseHelper private constructor(context: Context) :
     }
 
     @Synchronized
+    fun hasInviteCode(inviteCode: String): Boolean {
+        if (inviteCode.isBlank()) return false
+        readableDatabase.query(
+            "links", arrayOf("id"), "invite_code = ?", arrayOf(inviteCode), null, null, null
+        ).use { return it.moveToFirst() }
+    }
+
+    @Synchronized
+    fun hasInviteCodePrefix(prefix: String): Boolean {
+        if (prefix.length < 10) return false
+        readableDatabase.query(
+            "links", arrayOf("id"), "invite_code LIKE ? OR url LIKE ?",
+            arrayOf("%$prefix%", "%$prefix%"), null, null, null
+        ).use { return it.moveToFirst() }
+    }
+
+    @Synchronized
+    fun hasGroupName(name: String): Boolean {
+        val clean = name.trim()
+        if (clean.length < 4) return false
+        readableDatabase.query(
+            "links", arrayOf("id"), "name = ?", arrayOf(clean), null, null, null
+        ).use { return it.moveToFirst() }
+    }
+
+    @Synchronized
     fun insertLink(link: GroupLink): Boolean {
-        // منع التكرار على مستوى كود الدعوة الفريد بغض النظر عن صيغة الرابط
-        if (link.inviteCode.isNotBlank()) {
+        // منع التكرار الصارم على مستوى كود الدعوة الفريد والرابط الكامل
+        if (link.inviteCode.isNotBlank() && hasInviteCode(link.inviteCode)) return false
+        if (link.url.isNotBlank()) {
             readableDatabase.query(
-                "links", arrayOf("id"), "invite_code = ?", arrayOf(link.inviteCode), null, null, null
+                "links", arrayOf("id"), "url = ?", arrayOf(link.url), null, null, null
             ).use {
                 if (it.moveToFirst()) return false
             }
@@ -630,6 +677,40 @@ class DatabaseHelper private constructor(context: Context) :
     @Synchronized
     fun removeBlacklistWord(word: String) {
         writableDatabase.delete("blacklist", "word = ?", arrayOf(word))
+    }
+
+    /**
+     * يضيف كلمات القائمة السوداء الموسّعة (العقارات + الجنسيات والجاليات) مرة واحدة عند التحديث
+     * دون حذف أي كلمات أضافها المستخدم يدوياً.
+     */
+    @Synchronized
+    fun syncExtendedDefaultBlacklist() {
+        val db = writableDatabase
+        for (w in EXTENDED_DEFAULT_BLACKLIST) {
+            db.insertWithOnConflict("blacklist", null, ContentValues().apply {
+                put("word", w)
+            }, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    /**
+     * يحذف تلقائياً أي روابط غير محمية محفوظة مسبقاً يطابق اسمها القائمة السوداء.
+     */
+    @Synchronized
+    fun purgeBlacklistedLinks(matcher: (String, List<String>) -> Boolean): Int {
+        val bl = getBlacklist()
+        if (bl.isEmpty()) return 0
+        val all = getLinks()
+        var deleted = 0
+        for (item in all) {
+            if (item.isProtected) continue
+            if (item.name.isNotBlank() && matcher(item.name, bl)) {
+                writableDatabase.delete("links", "id = ?", arrayOf(item.id.toString()))
+                deleted++
+            }
+        }
+        if (deleted > 0) onDataChanged?.invoke()
+        return deleted
     }
 
     // --- القائمة البيضاء ---

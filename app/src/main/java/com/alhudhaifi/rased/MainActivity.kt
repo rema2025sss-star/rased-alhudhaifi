@@ -248,10 +248,15 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         db = DatabaseHelper.getInstance(this)
         val catsInit = db.getCategoriesMap()
+        if (!prefs().getBoolean("extended_blacklist_v304_synced", false)) {
+            db.syncExtendedDefaultBlacklist()
+            prefs().edit().putBoolean("extended_blacklist_v304_synced", true).apply()
+        }
         db.fixEncodedNamesAndRecategorize(
             decoder = { SmartEngine.decodeHtmlEntities(it) },
             categorizer = { name, type -> SmartEngine.detectCategoryByLinkName(name, catsInit, type) }
         )
+        db.purgeBlacklistedLinks { name, bl -> SmartEngine.isBlacklisted(name, bl) }
         RasedHelpers.initInterestNotifier(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -290,7 +295,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val appSubTv = TextView(this).apply {
-            text = "الإصدار 3.0.3 • يدعم بطاقات الدعوة والروابط المقسومة"
+            text = "الإصدار 3.0.4 • نسخ صامت للبطاقات وسرعة ذكية"
             setTextColor(Color.parseColor("#BFDBFE"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
@@ -923,7 +928,8 @@ class MainActivity : AppCompatActivity() {
             "📤 مشاركة روابط القسم الحالي كنص",
             "📥 استيراد ملف دردشة (.txt)",
             "💾 حفظ نسخة احتياطية كاملة (.json)",
-            "♻️ استرجاع نسخة احتياطية (.json)"
+            "♻️ استرجاع نسخة احتياطية (.json)",
+            "🧹 تنظيف فوري بالقائمة السوداء"
         )
         AlertDialog.Builder(this)
             .setTitle("إدارة راصد القروبات — الحذيفي v3.0")
@@ -1001,6 +1007,15 @@ class MainActivity : AppCompatActivity() {
                     21 -> importTxtLauncher.launch("text/*")
                     22 -> saveBackupJsonLauncher.launch("rased_backup_${fileDateFmt.format(Date())}.json")
                     23 -> restoreBackupLauncher.launch("*/*")
+                    24 -> {
+                        val removed = db.purgeBlacklistedLinks { name, bl -> SmartEngine.isBlacklisted(name, bl) }
+                        if (removed > 0) {
+                            Toast.makeText(this, "🧹 تم حذف $removed رابط مطابق للقائمة السوداء", Toast.LENGTH_LONG).show()
+                            refreshUI()
+                        } else {
+                            Toast.makeText(this, "✅ قائمتك نظيفة — لا توجد روابط مطابقة للقائمة السوداء", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }.show()
     }
@@ -1041,8 +1056,14 @@ class MainActivity : AppCompatActivity() {
             .setMessage(words.joinToString(" ، "))
             .setView(input)
             .setPositiveButton("إضافة") { _, _ ->
-                db.addBlacklistWord(input.text.toString())
-                Toast.makeText(this, "✅ تمت الإضافة للقائمة السوداء", Toast.LENGTH_SHORT).show()
+                val w = input.text.toString().trim()
+                if (w.isNotEmpty()) {
+                    db.addBlacklistWord(w)
+                    val removed = db.purgeBlacklistedLinks { name, bl -> SmartEngine.isBlacklisted(name, bl) }
+                    val msg = if (removed > 0) "✅ تمت الإضافة وحذف $removed رابط مطابق فوراً" else "✅ تمت الإضافة للقائمة السوداء"
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    if (removed > 0) refreshUI()
+                }
             }
             .setNeutralButton("حذف كلمة") { _, _ ->
                 db.removeBlacklistWord(input.text.toString().trim())
