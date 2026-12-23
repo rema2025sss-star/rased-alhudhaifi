@@ -10,6 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Auto-Extract Latest ZIP
+        run: |
+          LATEST_ZIP=$(ls rased-alhudhaifi-*.zip 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$LATEST_ZIP" ]; then
+            echo "Extracting: $LATEST_ZIP"
+            unzip -o "$LATEST_ZIP" -x ".github/*"
+          fi
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
